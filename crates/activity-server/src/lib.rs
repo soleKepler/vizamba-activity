@@ -563,6 +563,7 @@ struct ListenState {
 /// then on their presence updates (song, position, play or pause) are what to follow. They are told you joined.
 async fn listen_join(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(host): axum::extract::Path<String>) -> ApiResult<Json<activity_core::presence::PresenceEntry>> {
     let user = authed(&state, &headers)?;
+    let host = stored_name(&state, &host)?;
     if host == user {
         return Err(ApiError(StatusCode::BAD_REQUEST, "you cannot listen along with yourself"));
     }
@@ -823,12 +824,13 @@ struct ReactionRequest {
 
 /// React to what someone is playing right now. The person must be playing that very song (so reactions cannot be
 /// aimed at nothing), cannot be yourself, and must not have blocked you.
-async fn post_reaction(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<ReactionRequest>) -> ApiResult<StatusCode> {
+async fn post_reaction(State(state): State<AppState>, headers: HeaderMap, Json(mut req): Json<ReactionRequest>) -> ApiResult<StatusCode> {
     let user = authed(&state, &headers)?;
     if !activity_core::social::valid_reaction(&req.kind) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "unknown reaction"));
     }
     let kind = req.kind.clone();
+    req.to = stored_name(&state, &req.to)?;
     if req.to == user {
         return Err(ApiError(StatusCode::BAD_REQUEST, "you cannot react to yourself"));
     }
@@ -884,7 +886,7 @@ struct ChatRequest {
     song_id: Option<String>,
 }
 
-async fn post_chat(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<ChatRequest>) -> ApiResult<Json<activity_core::ChatMessage>> {
+async fn post_chat(State(state): State<AppState>, headers: HeaderMap, Json(mut req): Json<ChatRequest>) -> ApiResult<Json<activity_core::ChatMessage>> {
     let user = authed(&state, &headers)?;
     let mut raw = req.body.clone();
     if req.song_id.is_some() {
@@ -892,6 +894,9 @@ async fn post_chat(State(state): State<AppState>, headers: HeaderMap, Json(req):
         activity_core::clean_text(&mut raw, activity_core::social::MAX_CHAT_CHARS);
     }
     let body = activity_core::social::clean_chat_body(&raw).map_err(|m| ApiError(StatusCode::BAD_REQUEST, m))?;
+    if let Some(to) = &mut req.to {
+        *to = stored_name(&state, to)?;
+    }
     let now = now_ms();
     {
         let mut times = state.chat_times.lock().unwrap();
@@ -1206,6 +1211,11 @@ fn party_error(e: activity_core::party::PartyError) -> ApiError {
     ApiError(code, e.message())
 }
 
+/// The user a name someone typed means (names are found however their letters are cased).
+fn stored_name(state: &AppState, name: &str) -> ApiResult<String> {
+    db::canonical(&state.db.lock().unwrap(), name).map_err(internal)
+}
+
 /// The party protocol the app speaks, from its `X-SoundEra-Party` header (none: 1, the apps before the shared state).
 fn party_protocol(headers: &HeaderMap) -> u32 {
     headers.get("x-soundera-party").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse().ok()).unwrap_or(1)
@@ -1342,6 +1352,7 @@ async fn party_state(State(state): State<AppState>, headers: HeaderMap) -> ApiRe
 /// Only people you follow can be invited, and never someone who blocked you or whom you blocked.
 async fn party_invite(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(target): axum::extract::Path<String>) -> ApiResult<StatusCode> {
     let user = party_user(&state, &headers)?;
+    let target = stored_name(&state, &target)?;
     {
         let conn = state.db.lock().unwrap();
         if !db::following(&conn, &user).map_err(internal)?.contains(&target) {
@@ -1404,6 +1415,7 @@ async fn party_leave(State(state): State<AppState>, headers: HeaderMap) -> ApiRe
 
 async fn party_set_leader(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(target): axum::extract::Path<String>) -> ApiResult<Json<activity_core::party::PartyView>> {
     let user = party_user(&state, &headers)?;
+    let target = stored_name(&state, &target)?;
     let view = state.parties.lock().unwrap().set_leader(&user, &target).map_err(party_error)?;
     party_changed(&state);
     Ok(Json(view))
@@ -1411,6 +1423,7 @@ async fn party_set_leader(State(state): State<AppState>, headers: HeaderMap, axu
 
 async fn party_kick(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(target): axum::extract::Path<String>) -> ApiResult<Json<activity_core::party::PartyView>> {
     let user = party_user(&state, &headers)?;
+    let target = stored_name(&state, &target)?;
     let view = state.parties.lock().unwrap().kick(&user, &target).map_err(party_error)?;
     party_changed(&state);
     Ok(Json(view))

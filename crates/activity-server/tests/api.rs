@@ -1597,3 +1597,23 @@ async fn a_session_ends_with_its_user() {
     assert_eq!(status_of_me(&s, &back).await, 401);
     assert_eq!(status_of_me(&s, &here).await, 200);
 }
+
+#[tokio::test]
+async fn a_name_typed_by_hand_finds_the_person_in_every_call() {
+    let s = start().await;
+    let (a, b) = (s.login("alice").await, s.login("bob").await);
+    assert_eq!(s.put_to(&a, "/follows/Bob").await, 204);
+    assert_eq!(s.put_to(&a, "/party/invite/BOB").await, 204);
+    let id = s.get_json(&b, "/party").await["invites"][0]["party_id"].as_u64().unwrap();
+    assert_eq!(s.put_to(&b, &format!("/party/accept/{id}")).await, 200);
+    assert_eq!(s.put_to(&a, "/party/leader/Bob").await, 200);
+    assert_eq!(s.call(reqwest::Method::DELETE, "/party/members/ALICE", &b, None).await.status(), 200);
+    let whisper = s.post_json(&a, "/chat", json!({"body": "psst", "to": "Bob"})).await.json::<Value>().await.unwrap();
+    assert_eq!(whisper["to"], "bob");
+    assert_eq!(s.messages(&b).await.len(), 1);
+    s.put_presence(&b, Service::song("Two")).await;
+    let song = s.presence(&a).await[0]["song_id"].clone();
+    assert_eq!(s.post_json(&a, "/reactions", json!({"to": "BOB", "song_id": song, "kind": "fire"})).await.status(), 204);
+    assert_eq!(s.get_json(&b, "/reactions").await.as_array().unwrap().len(), 1);
+    assert_eq!(s.put_to(&a, "/listen/Bob").await, 200);
+}
