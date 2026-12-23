@@ -223,9 +223,10 @@ fn preview(body: &str) -> String {
     body.chars().take(activity_core::social::REPLY_PREVIEW_CHARS).collect()
 }
 
-/// A short look at message `id` for a reply: who wrote it and its first words; both `None` when it is gone.
+/// A short look at message `id` for a reply: who wrote it and its first words; both `None` when it is gone. A whisper
+/// is never quoted: the reply is read by people the whisper was not for.
 pub fn reply_ref(conn: &Connection, id: i64) -> rusqlite::Result<activity_core::ReplyRef> {
-    let found = conn.query_row("SELECT from_user, body FROM messages WHERE id = ?1", params![id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)));
+    let found = conn.query_row("SELECT from_user, body FROM messages WHERE id = ?1 AND to_user IS NULL", params![id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)));
     match found {
         Ok((from, body)) => Ok(activity_core::ReplyRef { id, from: Some(from), body: Some(preview(&body)) }),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(activity_core::ReplyRef { id, from: None, body: None }),
@@ -240,6 +241,11 @@ pub fn message_visible_to(conn: &Connection, id: i64, viewer: &str) -> rusqlite:
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// Is message `id` a whisper (for two people only)?
+pub fn is_whisper(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
+    conn.prepare("SELECT 1 FROM messages WHERE id = ?1 AND to_user IS NOT NULL")?.exists(params![id])
 }
 
 pub fn message_exists(conn: &Connection, id: i64) -> rusqlite::Result<bool> {

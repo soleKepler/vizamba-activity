@@ -713,6 +713,10 @@ async fn post_chat(State(state): State<AppState>, headers: HeaderMap, Json(req):
             if !db::message_visible_to(&conn, target, &user).map_err(internal)? {
                 return Err(ApiError(StatusCode::BAD_REQUEST, "that message is gone"));
             }
+            // A reply is for the room, and would put the whisper's words in front of everyone.
+            if db::is_whisper(&conn, target).map_err(internal)? {
+                return Err(ApiError(StatusCode::BAD_REQUEST, "a whisper cannot be answered in the room"));
+            }
         }
         if req.song_id.as_ref().is_some_and(|s| s.is_empty() || s.len() > 128 || s.chars().any(char::is_control)) || (req.song_id.is_some() && req.to.is_none()) {
             return Err(ApiError(StatusCode::BAD_REQUEST, "a suggestion needs a song and a person"));

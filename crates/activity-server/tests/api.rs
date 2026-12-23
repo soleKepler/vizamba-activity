@@ -624,7 +624,7 @@ async fn nobody_can_quote_a_whisper_they_cannot_see_or_block_themselves_in_anoth
     };
     let id = post(a.clone(), json!({"body": "psst", "to": "bob"})).await.json::<Value>().await.unwrap()["id"].as_i64().unwrap();
     assert_eq!(post(c.clone(), json!({"body": "what?", "reply_to": id})).await.status(), 400, "cara cannot see it");
-    assert_eq!(post(b.clone(), json!({"body": "ok", "reply_to": id})).await.status(), 200, "bob can");
+    assert_eq!(post(b.clone(), json!({"body": "ok", "reply_to": id})).await.status(), 400, "nor can bob: a reply is read by the room");
     assert_eq!(s.http.put(format!("{}/blocks/ALICE", s.base)).bearer_auth(&a).send().await.unwrap().status(), 400);
 }
 
@@ -1028,4 +1028,42 @@ async fn a_far_date_or_a_long_list_is_refused() {
     let long: Vec<(String, u32)> = (0..5000).map(|i| (format!("song-{i}"), 2)).collect();
     let long: Vec<(&str, u32)> = long.iter().map(|(s, p)| (s.as_str(), *p)).collect();
     assert_eq!(s.listen_to(&a, &long).await, 204);
+}
+
+// ---- Review fixes ----
+
+impl Service {
+    async fn call(&self, method: reqwest::Method, path: &str, session: &str, body: Option<Value>) -> reqwest::Response {
+        let mut request = self.http.request(method, format!("{}{path}", self.base)).bearer_auth(session);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        request.send().await.unwrap()
+    }
+
+    async fn post_json(&self, session: &str, path: &str, body: Value) -> reqwest::Response {
+        self.call(reqwest::Method::POST, path, session, Some(body)).await
+    }
+}
+
+#[tokio::test]
+async fn a_whisper_cannot_be_quoted_in_the_room() {
+    let s = start().await;
+    let (a, b, c) = (s.login("alice").await, s.login("bob").await, s.login("cara").await);
+    let id = s.post_json(&b, "/chat", json!({"body": "secret: alice only", "to": "alice"})).await.json::<Value>().await.unwrap()["id"].as_i64().unwrap();
+    // Either of its two people would put its words in front of everyone by answering it.
+    assert_eq!(s.post_json(&a, "/chat", json!({"body": "ok", "reply_to": id})).await.status(), 400);
+    assert_eq!(s.post_json(&b, "/chat", json!({"body": "and?", "reply_to": id})).await.status(), 400);
+    assert!(s.messages(&c).await.is_empty());
+}
+
+#[test]
+fn a_quote_of_a_whisper_stored_by_an_older_version_shows_nothing() {
+    let conn = db::open_in_memory().unwrap();
+    let now = activity_server::now_ms();
+    let whisper = db::add_message(&conn, "bob", "secret: alice only", None, Some("alice"), None, now, u64::MAX).unwrap();
+    db::add_message(&conn, "alice", "ok", Some(whisper), None, None, now, u64::MAX).unwrap();
+    let seen = db::messages_for(&conn, "cara", 0, 50).unwrap();
+    let reply = seen[0].reply.as_ref().unwrap();
+    assert_eq!((reply.from.as_deref(), reply.body.as_deref()), (None, None));
 }
