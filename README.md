@@ -141,7 +141,11 @@ port 4540.
 
 ```
 activity.example.com {
-	reverse_proxy 127.0.0.1:4540
+	reverse_proxy 127.0.0.1:4540 {
+		# The service reads who is calling from this header (CLIENT_IP_HEADER=X-Real-IP, as in deploy/). Keep this line:
+		# without it a caller could name any address.
+		header_up X-Real-IP {remote_host}
+	}
 }
 ```
 
