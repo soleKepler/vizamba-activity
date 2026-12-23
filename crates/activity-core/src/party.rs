@@ -167,6 +167,11 @@ impl Parties {
         self.by_id.get(&id).map(|p| p.leader.clone())
     }
 
+    /// Who is in party `id` (nobody when it is gone).
+    pub fn members_of(&self, id: u64) -> Vec<String> {
+        self.by_id.get(&id).map(|p| p.members.clone()).unwrap_or_default()
+    }
+
     /// The party `user` is in and its state, after looking whether its DJ has gone.
     pub fn sync_of(&mut self, user: &str, now_ms: u64) -> Option<(PartyView, Option<String>)> {
         self.expire(now_ms);

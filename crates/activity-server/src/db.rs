@@ -129,16 +129,17 @@ pub fn unfollow(conn: &Connection, follower: &str, followee: &str) -> rusqlite::
     Ok(conn.execute("DELETE FROM follows WHERE follower = ?1 AND followee = ?2", params![follower, followee])? > 0)
 }
 
-/// Who `user` follows, by name.
+/// Who `user` follows, by name. A pair where either blocked the other is left out (such a follow can be left over
+/// from before blocking refused it).
 pub fn following(conn: &Connection, user: &str) -> rusqlite::Result<Vec<String>> {
-    let mut stmt = conn.prepare("SELECT followee FROM follows WHERE follower = ?1 ORDER BY followee")?;
+    let mut stmt = conn.prepare(&format!("SELECT followee FROM follows WHERE follower = ?1 AND followee NOT IN ({HIDDEN}) ORDER BY followee"))?;
     let rows = stmt.query_map(params![user], |r| r.get::<_, String>(0))?;
     rows.collect()
 }
 
 /// Who follows `user`, by name.
 pub fn followers(conn: &Connection, user: &str) -> rusqlite::Result<Vec<String>> {
-    let mut stmt = conn.prepare("SELECT follower FROM follows WHERE followee = ?1 ORDER BY follower")?;
+    let mut stmt = conn.prepare(&format!("SELECT follower FROM follows WHERE followee = ?1 AND follower NOT IN ({HIDDEN}) ORDER BY follower"))?;
     let rows = stmt.query_map(params![user], |r| r.get::<_, String>(0))?;
     rows.collect()
 }
@@ -152,6 +153,14 @@ pub fn user_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
 }
 
 // ---- blocks ----
+
+/// Everyone who is hidden from the user `?1`: those they blocked, and those who blocked them. Blocking works both ways.
+const HIDDEN: &str = "SELECT blocked FROM blocks WHERE blocker = ?1 UNION SELECT blocker FROM blocks WHERE blocked = ?1";
+
+/// Has either of these two blocked the other?
+pub fn either_blocked(conn: &Connection, a: &str, b: &str) -> rusqlite::Result<bool> {
+    Ok(is_blocked(conn, a, b)? || is_blocked(conn, b, a)?)
+}
 
 pub fn block(conn: &Connection, blocker: &str, blocked: &str) -> rusqlite::Result<()> {
     conn.execute("INSERT OR IGNORE INTO blocks (blocker, blocked) VALUES (?1, ?2)", params![blocker, blocked])?;
@@ -192,13 +201,13 @@ pub struct ReactionRow {
     pub created_at_ms: u64,
 }
 
-/// Reactions `user` received since `since_ms`, newest first, from people they have not blocked.
+/// Reactions `user` received since `since_ms`, newest first, from people neither of the two has blocked.
 pub fn reactions_for(conn: &Connection, user: &str, since_ms: u64, limit: u32) -> rusqlite::Result<Vec<ReactionRow>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT from_user, song_id, kind, created_at FROM reactions
-         WHERE to_user = ?1 AND created_at >= ?2 AND from_user NOT IN (SELECT blocked FROM blocks WHERE blocker = ?1)
+         WHERE to_user = ?1 AND created_at >= ?2 AND from_user NOT IN ({HIDDEN})
          ORDER BY id DESC LIMIT ?3",
-    )?;
+    ))?;
     let rows = stmt.query_map(params![user, since_ms as i64, limit], |r| Ok(ReactionRow { from: r.get(0)?, song_id: r.get(1)?, kind: r.get(2)?, created_at_ms: r.get::<_, i64>(3)? as u64 }))?;
     rows.collect()
 }
@@ -224,9 +233,9 @@ fn preview(body: &str) -> String {
 }
 
 /// A short look at message `id` for a reply: who wrote it and its first words; both `None` when it is gone. A whisper
-/// is never quoted: the reply is read by people the whisper was not for.
-pub fn reply_ref(conn: &Connection, id: i64) -> rusqlite::Result<activity_core::ReplyRef> {
-    let found = conn.query_row("SELECT from_user, body FROM messages WHERE id = ?1 AND to_user IS NULL", params![id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)));
+/// is never quoted (the reply is read by people the whisper was not for), nor is a person `viewer` has a block with.
+pub fn reply_ref(conn: &Connection, id: i64, viewer: &str) -> rusqlite::Result<activity_core::ReplyRef> {
+    let found = conn.query_row(&format!("SELECT from_user, body FROM messages WHERE id = ?2 AND to_user IS NULL AND from_user NOT IN ({HIDDEN})"), params![viewer, id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)));
     match found {
         Ok((from, body)) => Ok(activity_core::ReplyRef { id, from: Some(from), body: Some(preview(&body)) }),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(activity_core::ReplyRef { id, from: None, body: None }),
@@ -234,10 +243,11 @@ pub fn reply_ref(conn: &Connection, id: i64) -> rusqlite::Result<activity_core::
     }
 }
 
-/// Can `viewer` see message `id`? A whisper only its two people can; a missing message counts as not visible.
+/// Can `viewer` see message `id`? A whisper only its two people can, and nobody can see a message of someone they
+/// have a block with; a missing message counts as not visible.
 pub fn message_visible_to(conn: &Connection, id: i64, viewer: &str) -> rusqlite::Result<bool> {
     match conn.query_row("SELECT from_user, to_user FROM messages WHERE id = ?1", params![id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))) {
-        Ok((from, to)) => Ok(to.is_none_or(|t| t == viewer || from == viewer)),
+        Ok((from, to)) => Ok(to.is_none_or(|t| t == viewer || from == viewer) && !either_blocked(conn, viewer, &from)?),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
         Err(e) => Err(e),
     }
@@ -255,23 +265,23 @@ pub fn message_exists(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
     })
 }
 
-/// The newest `limit` messages after id `after`, oldest first, leaving out people `viewer` has blocked.
+/// The newest `limit` messages after id `after`, oldest first, leaving out people `viewer` has a block with.
 pub fn messages_for(conn: &Connection, viewer: &str, after: i64, limit: u32) -> rusqlite::Result<Vec<activity_core::ChatMessage>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, from_user, body, created_at, reply_to, to_user, song_id FROM (
             SELECT id, from_user, body, created_at, reply_to, to_user, song_id FROM messages
-            WHERE id > ?2 AND from_user NOT IN (SELECT blocked FROM blocks WHERE blocker = ?1)
+            WHERE id > ?2 AND from_user NOT IN ({HIDDEN})
               AND (to_user IS NULL OR to_user = ?1 OR from_user = ?1)
             ORDER BY id DESC LIMIT ?3
          ) ORDER BY id",
-    )?;
+    ))?;
     let rows: Vec<(activity_core::ChatMessage, Option<i64>)> = stmt
         .query_map(params![viewer, after, limit], |r| Ok((activity_core::ChatMessage { id: r.get(0)?, from: r.get(1)?, body: r.get(2)?, created_at_ms: r.get::<_, i64>(3)? as u64, reply: None, to: r.get(5)?, song_id: r.get(6)?, reactions: Vec::new() }, r.get::<_, Option<i64>>(4)?)))?
         .collect::<rusqlite::Result<_>>()?;
     rows.into_iter()
         .map(|(mut m, reply_to)| {
             if let Some(id) = reply_to {
-                m.reply = Some(reply_ref(conn, id)?);
+                m.reply = Some(reply_ref(conn, id, viewer)?);
             }
             m.reactions = message_reactions(conn, m.id, viewer)?;
             Ok(m)
@@ -288,14 +298,14 @@ pub fn delete_own_message(conn: &Connection, user: &str, id: i64) -> rusqlite::R
     Ok(gone)
 }
 
-/// The emoji on message `id` as `viewer` sees them (people the viewer blocked do not count).
+/// The emoji on message `id` as `viewer` sees them (people the viewer has a block with do not count).
 pub fn message_reactions(conn: &Connection, id: i64, viewer: &str) -> rusqlite::Result<Vec<activity_core::social::MessageReaction>> {
-    let mut stmt = conn.prepare(
-        "SELECT emoji, COUNT(*), MAX(user = ?2) FROM message_reactions
-         WHERE message_id = ?1 AND user NOT IN (SELECT blocked FROM blocks WHERE blocker = ?2)
+    let mut stmt = conn.prepare(&format!(
+        "SELECT emoji, COUNT(*), MAX(user = ?1) FROM message_reactions
+         WHERE message_id = ?2 AND user NOT IN ({HIDDEN})
          GROUP BY emoji ORDER BY MIN(rowid)",
-    )?;
-    let rows = stmt.query_map(params![id, viewer], |r| Ok(activity_core::social::MessageReaction { emoji: r.get(0)?, count: r.get::<_, i64>(1)? as u32, mine: r.get::<_, i64>(2)? != 0 }))?;
+    ))?;
+    let rows = stmt.query_map(params![viewer, id], |r| Ok(activity_core::social::MessageReaction { emoji: r.get(0)?, count: r.get::<_, i64>(1)? as u32, mine: r.get::<_, i64>(2)? != 0 }))?;
     rows.collect()
 }
 

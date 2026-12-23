@@ -1067,3 +1067,97 @@ fn a_quote_of_a_whisper_stored_by_an_older_version_shows_nothing() {
     let reply = seen[0].reply.as_ref().unwrap();
     assert_eq!((reply.from.as_deref(), reply.body.as_deref()), (None, None));
 }
+
+impl Service {
+    async fn put_to(&self, session: &str, path: &str) -> u16 {
+        self.call(reqwest::Method::PUT, path, session, None).await.status().as_u16()
+    }
+
+    async fn get_json(&self, session: &str, path: &str) -> Value {
+        self.call(reqwest::Method::GET, path, session, None).await.json().await.unwrap()
+    }
+
+    async fn say(&self, session: &str, body: &str, reply_to: Option<i64>) -> i64 {
+        let r = self.post_json(session, "/chat", json!({"body": body, "reply_to": reply_to})).await;
+        assert_eq!(r.status(), 200, "{body}");
+        r.json::<Value>().await.unwrap()["id"].as_i64().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_blocked_person_no_longer_reads_the_blockers_chat_or_reacts_to_it() {
+    let s = start().await;
+    let (a, b) = (s.login("alice").await, s.login("bob").await);
+    let before = s.say(&a, "before the block", None).await;
+    assert_eq!(s.put_to(&a, "/blocks/bob").await, 204);
+    let url = s.base.replace("http://", "ws://") + &format!("/ws?session={b}");
+    let (mut ws_b, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    s.say(&a, "after the block", None).await;
+    assert!(s.messages(&b).await.is_empty(), "blocking works both ways");
+    nothing_more(&mut ws_b).await;
+    // Nor can bob quote or decorate what he cannot see.
+    assert_eq!(s.post_json(&b, "/chat", json!({"body": "quoting", "reply_to": before})).await.status(), 400);
+    assert_eq!(s.call(reqwest::Method::PUT, &format!("/chat/{before}/reactions"), &b, Some(json!({"emoji": "🎉"}))).await.status(), 404);
+}
+
+#[tokio::test]
+async fn a_reaction_between_two_people_who_blocked_goes_nowhere_either_way() {
+    let s = start().await;
+    let (a, b) = (s.login("alice").await, s.login("bob").await);
+    s.put_presence(&b, Service::song("Two")).await;
+    assert_eq!(s.put_to(&a, "/blocks/bob").await, 204);
+    assert_eq!(s.react(&a, "bob", "s1", "fire").await.status(), 204);
+    assert_eq!(s.get_json(&b, "/reactions").await, json!([]), "alice blocked bob, so bob hears nothing of her");
+}
+
+#[tokio::test]
+async fn a_blocked_person_cannot_follow_again_and_is_not_told() {
+    let s = start().await;
+    let (a, b) = (s.login("alice").await, s.login("bob").await);
+    assert_eq!(s.put_to(&a, "/blocks/bob").await, 204);
+    assert_eq!(s.put_to(&b, "/follows/alice").await, 204, "he is not told that he is blocked");
+    assert_eq!(s.get_json(&b, "/follows").await["following"], json!([]));
+    assert_eq!(s.get_json(&a, "/follows").await["followers"], json!([]));
+    assert_eq!(s.put_to(&a, "/follows/bob").await, 403, "her own block: unblock first");
+}
+
+#[test]
+fn a_follow_left_over_between_a_blocked_pair_is_not_shown() {
+    let conn = db::open_in_memory().unwrap();
+    db::block(&conn, "alice", "bob").unwrap();
+    db::follow(&conn, "bob", "alice", 1).unwrap(); // made by an older version, after the block
+    assert!(db::followers(&conn, "alice").unwrap().is_empty());
+    assert!(db::following(&conn, "bob").unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_quote_never_shows_a_blocked_persons_words() {
+    let s = start().await;
+    let (a, b, c) = (s.login("alice").await, s.login("bob").await, s.login("cara").await);
+    assert_eq!(s.put_to(&a, "/blocks/bob").await, 204);
+    let url = s.base.replace("http://", "ws://") + &format!("/ws?session={a}");
+    let (mut ws_a, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let rude = s.say(&b, "something rude", None).await;
+    s.say(&c, "answering bob", Some(rude)).await;
+    let live = next_event(&mut ws_a).await;
+    assert_eq!(live["message"]["reply"], json!({"id": rude, "from": null, "body": null}), "{live}");
+    let listed = s.messages(&a).await;
+    assert_eq!(listed[0]["reply"], json!({"id": rude, "from": null, "body": null}));
+    assert_eq!(s.messages(&c).await[1]["reply"]["body"], "something rude", "cara blocked nobody");
+}
+
+#[tokio::test]
+async fn nobody_can_bring_a_blocked_pair_into_one_party() {
+    let s = start().await;
+    let (a, b, c) = (s.login("alice").await, s.login("bob").await, s.login("cara").await);
+    s.put_to(&c, "/follows/alice").await;
+    s.put_to(&c, "/follows/bob").await;
+    assert_eq!(s.put_to(&c, "/party/invite/bob").await, 204);
+    assert_eq!(s.put_to(&c, "/party/invite/alice").await, 204);
+    let id = s.get_json(&a, "/party").await["invites"][0]["party_id"].as_u64().unwrap();
+    assert_eq!(s.put_to(&a, &format!("/party/accept/{id}")).await, 200);
+    assert_eq!(s.put_to(&a, "/blocks/bob").await, 204);
+    assert_eq!(s.get_json(&b, "/party").await["invites"], json!([]), "not even offered");
+    assert_eq!(s.put_to(&b, &format!("/party/accept/{id}")).await, 404);
+    assert_eq!(s.get_json(&a, "/party").await["party"]["members"], json!(["cara", "alice"]));
+}

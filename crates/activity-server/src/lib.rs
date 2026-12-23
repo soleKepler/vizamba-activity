@@ -64,20 +64,33 @@ pub enum Event {
 
 impl Event {
     /// Should `viewer` get this event? Nobody gets an echo of their own action, a reaction goes only to the person
-    /// it is for, and nothing from someone the viewer has blocked is delivered.
+    /// it is for, and nothing passes between two people when either has blocked the other.
     fn is_for(&self, viewer: &str, db: &rusqlite::Connection) -> bool {
-        let blocked = |who: &str| db::is_blocked(db, viewer, who).unwrap_or(false);
-        // Presence is hidden both ways between two people when either has blocked the other.
-        let either = |who: &str| blocked(who) || db::is_blocked(db, who, viewer).unwrap_or(false);
+        // Unsure (the database cannot be read) means nothing is passed on.
+        let blocked = |who: &str| db::either_blocked(db, viewer, who).unwrap_or(true);
         match self {
-            Event::Presence { entry } => entry.user != viewer && !either(&entry.user),
-            Event::PresenceEnded { user } => user != viewer && !either(user),
+            Event::Presence { entry } => entry.user != viewer && !blocked(&entry.user),
+            Event::PresenceEnded { user } => user != viewer && !blocked(user),
             Event::Reaction { from, to, .. } => to == viewer && !blocked(from),
             Event::Chat { message } => message.from != viewer && !blocked(&message.from) && message.to.as_deref().is_none_or(|t| t == viewer),
             Event::ChatDeleted { .. } => true,
             Event::ListenerJoined { host, .. } | Event::ListenerLeft { host, .. } => host == viewer,
             Event::ListenEnded { listeners, .. } => listeners.iter().any(|l| l == viewer),
         }
+    }
+
+    /// The event as `viewer` may see it: a chat message's quote is made once for everyone, so it is blanked here for
+    /// someone who has a block with the person quoted.
+    fn seen_by(mut self, viewer: &str, db: &rusqlite::Connection) -> Event {
+        if let Event::Chat { message } = &mut self {
+            if let Some(reply) = &mut message.reply {
+                if reply.from.as_deref().is_some_and(|who| db::either_blocked(db, viewer, who).unwrap_or(true)) {
+                    reply.from = None;
+                    reply.body = None;
+                }
+            }
+        }
+        self
     }
 }
 
@@ -608,6 +621,13 @@ async fn follow_user(State(state): State<AppState>, headers: HeaderMap, axum::ex
     if !db::user_exists(&conn, &target).map_err(internal)? {
         return Err(ApiError(StatusCode::NOT_FOUND, "that person has not used the activity service yet"));
     }
+    if db::is_blocked(&conn, &user, &target).map_err(internal)? {
+        return Err(ApiError(StatusCode::FORBIDDEN, "unblock that person first"));
+    }
+    if db::is_blocked(&conn, &target, &user).map_err(internal)? {
+        // As with reactions, someone who is blocked is not told: the follow simply goes nowhere.
+        return Ok(StatusCode::NO_CONTENT);
+    }
     db::follow(&conn, &user, &target, now_ms() / 1000).map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -653,7 +673,7 @@ async fn post_reaction(State(state): State<AppState>, headers: HeaderMap, Json(r
     let now = now_ms();
     let is_new = {
         let conn = state.db.lock().unwrap();
-        if db::is_blocked(&conn, &req.to, &user).map_err(internal)? {
+        if db::either_blocked(&conn, &req.to, &user).map_err(internal)? {
             // Do not tell the sender they are blocked: the reaction simply goes nowhere.
             return Ok(StatusCode::NO_CONTENT);
         }
@@ -737,7 +757,7 @@ async fn post_chat(State(state): State<AppState>, headers: HeaderMap, Json(req):
         }
         let id = db::add_message(&conn, &user, &body, req.reply_to, req.to.as_deref(), req.song_id.as_deref(), now, activity_core::social::CHAT_KEEP_MS).map_err(internal)?;
         let reply = match req.reply_to {
-            Some(target) => Some(db::reply_ref(&conn, target).map_err(internal)?),
+            Some(target) => Some(db::reply_ref(&conn, target, &user).map_err(internal)?),
             None => None,
         };
         (id, reply)
@@ -941,8 +961,11 @@ async fn ws_loop(state: AppState, user: String, mut socket: WebSocket) {
         tokio::select! {
             event = events.recv() => match event {
                 Ok(event) => {
-                    let wanted = event.is_for(&user, &state.db.lock().unwrap());
-                    if !wanted { continue }
+                    let event = {
+                        let conn = state.db.lock().unwrap();
+                        event.is_for(&user, &conn).then(|| event.seen_by(&user, &conn))
+                    };
+                    let Some(event) = event else { continue };
                     let Ok(text) = serde_json::to_string(&event) else { continue };
                     if socket.send(Message::Text(text.into())).await.is_err() { break }
                 }
@@ -1096,9 +1119,17 @@ async fn service_time() -> Json<TimeOut> {
 
 async fn party_state(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<PartyOut>> {
     let user = party_user(&state, &headers)?;
-    let mut parties = state.parties.lock().unwrap();
-    let invites = parties.invites_for(&user, now_ms());
-    Ok(Json(PartyOut { party: parties.party_of(&user), invites }))
+    let (party, mut invites) = {
+        let mut parties = state.parties.lock().unwrap();
+        let invites = parties.invites_for(&user, now_ms());
+        (parties.party_of(&user), invites)
+    };
+    {
+        // A party with someone you have a block with is not offered.
+        let conn = state.db.lock().unwrap();
+        invites.retain(|i| !i.members.iter().any(|m| db::either_blocked(&conn, &user, m).unwrap_or(true)));
+    }
+    Ok(Json(PartyOut { party, invites }))
 }
 
 /// Only people you follow can be invited, and never someone who blocked you or whom you blocked.
@@ -1119,6 +1150,16 @@ async fn party_invite(State(state): State<AppState>, headers: HeaderMap, axum::e
 
 async fn party_accept(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<u64>) -> ApiResult<Json<activity_core::party::PartyView>> {
     let user = party_user(&state, &headers)?;
+    // Whoever invited, nobody joins a party that holds someone they have a block with.
+    let members = state.parties.lock().unwrap().members_of(id);
+    {
+        let conn = state.db.lock().unwrap();
+        for member in &members {
+            if db::either_blocked(&conn, &user, member).map_err(internal)? {
+                return Err(party_error(activity_core::party::PartyError::NoSuchInvite));
+            }
+        }
+    }
     let accepted = state.parties.lock().unwrap().accept(&user, id, now_ms());
     if accepted == Err(activity_core::party::PartyError::NeedsUpdate) {
         // An old app shows its own words for a refused call, which would mislead: a whisper from the DJ says what to do.
