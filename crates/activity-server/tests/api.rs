@@ -143,8 +143,6 @@ async fn switching_sharing_off_hides_you_and_refuses_new_updates() {
 async fn bad_presence_is_refused() {
     let s = start().await;
     let a = s.login("alice").await;
-    assert_eq!(s.put_presence(&a, Service::song(&"x".repeat(400))).await.status(), 400);
-    assert_eq!(s.put_presence(&a, Service::song("line\nbreak")).await.status(), 400);
     assert_eq!(s.put_presence(&a, json!({"title": "no song id"})).await.status(), 422);
     let big = "x".repeat(20_000);
     assert_eq!(s.http.put(format!("{}/presence", s.base)).bearer_auth(&a).header("content-type", "application/json").body(format!("{{\"title\":\"{big}\"}}")).send().await.unwrap().status(), 413);
@@ -1292,4 +1290,44 @@ async fn the_block_list_is_bounded() {
     }
     assert_eq!(s.put_to(&a, "/blocks/one-too-many").await, 409);
     assert_eq!(s.put_to(&a, "/blocks/person1").await, 204, "blocking someone again is not one more");
+}
+
+#[tokio::test]
+async fn an_odd_tag_is_cleaned_instead_of_refusing_the_whole_call() {
+    let s = start().await;
+    let (a, b) = (s.login("alice").await, s.login("bob").await);
+    let mut song = Service::song(&"x".repeat(400));
+    song["artist"] = json!("Tab\there");
+    song["album"] = json!("line\nbreak");
+    assert_eq!(s.put_presence(&a, song).await.status(), 204);
+    let seen = &s.presence(&b).await[0];
+    assert_eq!(seen["title"].as_str().unwrap().chars().count(), 300);
+    assert_eq!((seen["artist"].as_str(), seen["album"].as_str()), (Some("Tab here"), Some("line break")));
+
+    // A device and the songs handed to it.
+    let long = "n".repeat(100);
+    let device = json!({"kind": "computer", "name": long, "now": {"title": "a\tb", "artist": "c", "playing": true}});
+    assert_eq!(s.call(reqwest::Method::PUT, "/devices/desk-0001", &a, Some(device)).await.status(), 204);
+    let devices = s.get_json(&a, "/devices").await;
+    assert_eq!((devices[0]["name"].as_str().unwrap().chars().count(), devices[0]["now"]["title"].as_str()), (40, Some("a b")));
+    let play = json!({"kind": "play", "from": "phone-001", "songs": [{"id": "s1", "title": "One\ttwo", "album": "y".repeat(400)}], "index": 0, "position_ms": 0, "playing": true});
+    // The sender hears "sent" once the device took it, so the device waits at the same time.
+    let other = Service { base: s.base.clone(), http: s.http.clone() };
+    let session = a.clone();
+    let waiting = tokio::spawn(async move { other.get_json(&session, "/devices/desk-0001/inbox?wait=20").await });
+    assert_eq!(s.post_json(&a, "/devices/desk-0001/inbox", play).await.status(), 204);
+    let got = waiting.await.unwrap();
+    let handed = &got["command"]["songs"][0];
+    assert_eq!((handed["title"].as_str(), handed["album"].as_str().unwrap().len()), (Some("One two"), 300), "{got}");
+
+    // A profile's names, and the title a suggested song travels with.
+    let profile = json!({"plays": 1, "liked": 0, "playlists": 0, "top_artists": [{"name": "A\tB", "plays": 1}, {"name": "", "plays": 1}], "top_genres": [{"name": "g".repeat(200), "plays": 1}]});
+    assert_eq!(s.call(reqwest::Method::PUT, "/profile", &a, Some(profile)).await.status(), 204);
+    let shown = s.get_json(&b, "/profile/alice").await;
+    assert_eq!(shown["summary"]["top_artists"], json!([{"name": "A B", "plays": 1}]), "{shown}");
+    assert_eq!(shown["summary"]["top_genres"][0]["name"].as_str().unwrap().len(), 120);
+    let suggestion = json!({"body": "Song\tname\u{7}", "song_id": "s1", "to": "bob"});
+    assert_eq!(s.post_json(&a, "/chat", suggestion).await.status(), 200);
+    assert_eq!(s.messages(&b).await[0]["body"], "Song name");
+    assert_eq!(s.post_json(&a, "/chat", json!({"body": "typed\tby hand", "to": "bob"})).await.status(), 400, "what a person types is still checked");
 }

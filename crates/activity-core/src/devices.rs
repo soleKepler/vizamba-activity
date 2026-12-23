@@ -94,6 +94,15 @@ fn good_text(text: &str, max: usize) -> bool {
 }
 
 impl DeviceInfo {
+    /// Tidy the texts that are shown, before `validate`.
+    pub fn clean(&mut self) {
+        crate::clean_text(&mut self.name, MAX_NAME);
+        if let Some(now) = &mut self.now {
+            crate::clean_text(&mut now.title, MAX_TEXT);
+            crate::clean_text(&mut now.artist, MAX_TEXT);
+        }
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if !good_text(&self.name, MAX_NAME) {
             return Err("a bad device name");
@@ -109,6 +118,17 @@ impl Command {
     pub fn from(&self) -> &str {
         match self {
             Command::Play { from, .. } | Command::Pull { from } => from,
+        }
+    }
+
+    /// Tidy the texts that are shown, before `validate`. Ids and file types stay as sent.
+    pub fn clean(&mut self) {
+        if let Command::Play { songs, .. } = self {
+            for s in songs {
+                for text in [&mut s.title, &mut s.artist, &mut s.album] {
+                    crate::clean_text(text, MAX_TEXT);
+                }
+            }
         }
     }
 

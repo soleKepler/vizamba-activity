@@ -113,6 +113,16 @@ pub struct ProfileSummary {
 }
 
 impl ProfileSummary {
+    /// Tidy the names (they come from tags), before `validate`.
+    pub fn clean(&mut self) {
+        for list in [&mut self.top_artists, &mut self.top_genres] {
+            for r in list.iter_mut() {
+                crate::clean_text(&mut r.name, 120);
+            }
+            list.retain(|r| !r.name.trim().is_empty());
+        }
+    }
+
     /// Refuse what is too long or makes no sense (this comes from other people's computers).
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.top_artists.len() > 5 || self.top_genres.len() > 5 {

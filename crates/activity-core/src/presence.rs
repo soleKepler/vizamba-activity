@@ -35,6 +35,13 @@ pub struct PresenceUpdate {
 }
 
 impl PresenceUpdate {
+    /// Tidy the texts that are shown, before `validate`.
+    pub fn clean(&mut self) {
+        for text in [&mut self.title, &mut self.artist, &mut self.album, &mut self.device] {
+            crate::clean_text(text, MAX_TEXT);
+        }
+    }
+
     /// Refuse what is too long, has control characters or makes no sense. Text is only ever shown, never run.
     pub fn validate(&self) -> Result<(), &'static str> {
         for text in [&self.song_id, &self.title, &self.artist, &self.album, &self.device, &self.device_id] {

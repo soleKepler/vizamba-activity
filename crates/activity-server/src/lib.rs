@@ -467,8 +467,9 @@ async fn listen_state(State(state): State<AppState>, headers: HeaderMap) -> ApiR
     Ok(Json(ListenState { listening_to, listeners }))
 }
 
-async fn put_presence(State(state): State<AppState>, headers: HeaderMap, Json(update): Json<PresenceUpdate>) -> ApiResult<StatusCode> {
+async fn put_presence(State(state): State<AppState>, headers: HeaderMap, Json(mut update): Json<PresenceUpdate>) -> ApiResult<StatusCode> {
     let user = authed(&state, &headers)?;
+    update.clean();
     update.validate().map_err(|m| ApiError(StatusCode::BAD_REQUEST, m))?;
     if !db::share_presence(&state.db.lock().unwrap(), &user).map_err(internal)? {
         return Err(ApiError(StatusCode::FORBIDDEN, "sharing is switched off"));
@@ -503,9 +504,10 @@ fn device_id_ok(id: &str) -> ApiResult<()> {
     }
 }
 
-async fn put_device(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>, Json(info): Json<DeviceInfo>) -> ApiResult<StatusCode> {
+async fn put_device(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>, Json(mut info): Json<DeviceInfo>) -> ApiResult<StatusCode> {
     let user = authed(&state, &headers)?;
     device_id_ok(&id)?;
+    info.clean();
     info.validate().map_err(|m| ApiError(StatusCode::BAD_REQUEST, m))?;
     state.devices.lock().unwrap().put(&user, &id, info, now_ms()).map_err(|m| ApiError(StatusCode::CONFLICT, m))?;
     Ok(StatusCode::NO_CONTENT)
@@ -575,9 +577,10 @@ async fn read_inbox(State(state): State<AppState>, headers: HeaderMap, axum::ext
     }
 }
 
-async fn leave_command(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>, Json(command): Json<Command>) -> ApiResult<StatusCode> {
+async fn leave_command(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>, Json(mut command): Json<Command>) -> ApiResult<StatusCode> {
     let user = authed(&state, &headers)?;
     device_id_ok(&id)?;
+    command.clean();
     command.validate().map_err(|m| ApiError(StatusCode::BAD_REQUEST, m))?;
     let gone = || ApiError(StatusCode::NOT_FOUND, "that device is not there");
     let ticket = state.devices.lock().unwrap().send(&user, &id, command, now_ms()).ok_or_else(gone)?;
@@ -750,7 +753,12 @@ struct ChatRequest {
 
 async fn post_chat(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<ChatRequest>) -> ApiResult<Json<activity_core::ChatMessage>> {
     let user = authed(&state, &headers)?;
-    let body = activity_core::social::clean_chat_body(&req.body).map_err(|m| ApiError(StatusCode::BAD_REQUEST, m))?;
+    let mut raw = req.body.clone();
+    if req.song_id.is_some() {
+        // A suggestion's text is the title from the song's tags, not something typed.
+        activity_core::clean_text(&mut raw, activity_core::social::MAX_CHAT_CHARS);
+    }
+    let body = activity_core::social::clean_chat_body(&raw).map_err(|m| ApiError(StatusCode::BAD_REQUEST, m))?;
     let now = now_ms();
     {
         let mut times = state.chat_times.lock().unwrap();
@@ -802,8 +810,9 @@ async fn post_chat(State(state): State<AppState>, headers: HeaderMap, Json(req):
 
 /// Send your own profile summary (plays, liked songs, playlists, top artists and genres) so other people can see it.
 /// Only while sharing is on; switching sharing off removes it.
-async fn put_profile(State(state): State<AppState>, headers: HeaderMap, Json(summary): Json<activity_core::ProfileSummary>) -> ApiResult<StatusCode> {
+async fn put_profile(State(state): State<AppState>, headers: HeaderMap, Json(mut summary): Json<activity_core::ProfileSummary>) -> ApiResult<StatusCode> {
     let user = authed(&state, &headers)?;
+    summary.clean();
     summary.validate().map_err(|m| ApiError(StatusCode::BAD_REQUEST, m))?;
     let conn = state.db.lock().unwrap();
     if !db::share_presence(&conn, &user).map_err(internal)? {
