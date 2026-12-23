@@ -1362,3 +1362,15 @@ async fn a_picture_of_very_many_pixels_is_refused_before_it_is_decoded() {
     assert_eq!(r.status(), 400);
     assert_eq!(r.json::<Value>().await.unwrap()["error"], "that picture is too large");
 }
+
+#[tokio::test]
+async fn a_lone_inviter_is_not_left_in_a_party_of_one() {
+    let s = start().await;
+    let (a, b) = (s.login("alice").await, s.login("bob").await);
+    s.put_to(&a, "/follows/bob").await;
+    assert_eq!(s.put_to(&a, "/party/invite/bob").await, 204);
+    let id = s.get_json(&b, "/party").await["invites"][0]["party_id"].as_u64().unwrap();
+    assert_eq!(s.get_json(&a, "/party").await["party"]["members"], json!(["alice"]));
+    assert_eq!(s.call(reqwest::Method::DELETE, &format!("/party/invites/{id}"), &b, None).await.status(), 204);
+    assert_eq!(s.get_json(&a, "/party").await["party"], Value::Null);
+}

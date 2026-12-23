@@ -265,7 +265,12 @@ fn bearer(headers: &HeaderMap) -> ApiResult<String> {
 }
 
 fn authed(state: &AppState, headers: &HeaderMap) -> ApiResult<String> {
-    user_from(state, &bearer(headers)?)
+    let user = user_from(state, &bearer(headers)?)?;
+    // Any request says this person is still there, for their party.
+    if state.parties.lock().unwrap().heard_from(&user, now_ms()) {
+        party_changed(state);
+    }
+    Ok(user)
 }
 
 #[derive(Deserialize)]

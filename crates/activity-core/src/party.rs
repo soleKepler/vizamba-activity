@@ -12,6 +12,9 @@ pub const INVITE_TTL_MS: u64 = 2 * 60_000;
 pub const SYNC_PROTOCOL: u32 = 2;
 /// A DJ who has written the party's state and then not for this long has gone: the next member takes over.
 pub const DJ_GONE_MS: u64 = 20_000;
+/// A member whose apps have sent nothing for this long has gone, and leaves the party. An app that runs asks every few
+/// seconds; this is long enough for a lost connection or a restart.
+pub const PARTY_MEMBER_GONE_MS: u64 = 5 * 60 * 1000;
 /// The biggest party state a DJ may write.
 pub const MAX_SYNC_BYTES: usize = 64 * 1024;
 
@@ -103,6 +106,8 @@ pub struct Parties {
     stamp: u64,
     /// The party protocol each person's app said it speaks last.
     protocol: HashMap<String, u32>,
+    /// When each member (or past member) was last heard from.
+    seen: HashMap<String, u64>,
 }
 
 impl Parties {
@@ -142,6 +147,16 @@ impl Parties {
     /// What `user`'s app says it speaks (on every party call).
     pub fn note_protocol(&mut self, user: &str, protocol: u32) {
         self.protocol.insert(user.to_string(), protocol);
+    }
+
+    /// `user`'s app just asked for something. Whoever has been silent too long is removed first, so someone who comes
+    /// back days later is not still a member. True when a party changed.
+    pub fn heard_from(&mut self, user: &str, now_ms: u64) -> bool {
+        let before = self.stamp;
+        let parties = self.by_id.len();
+        self.expire(now_ms);
+        self.seen.insert(user.to_string(), now_ms);
+        self.stamp != before || self.by_id.len() != parties
     }
 
     fn protocol_of(&self, user: &str) -> u32 {
@@ -197,11 +212,25 @@ impl Parties {
         for list in self.invites.values_mut() {
             list.retain(|i| now_ms.saturating_sub(i.at_ms) < INVITE_TTL_MS);
         }
-        self.invites.retain(|_, l| !l.is_empty());
-        let alive: Vec<u64> = self.by_id.keys().copied().collect();
-        for list in self.invites.values_mut() {
-            list.retain(|i| alive.contains(&i.party_id));
+        // Members who went away without leaving.
+        let silent: Vec<String> = self.member_of.keys().filter(|m| now_ms.saturating_sub(self.seen.get(*m).copied().unwrap_or(0)) >= PARTY_MEMBER_GONE_MS).cloned().collect();
+        for member in silent {
+            self.leave(&member);
         }
+        // A party of one that waits for nobody is over.
+        let lonely: Vec<u64> = self.by_id.values().filter(|p| p.members.len() == 1 && !self.invites.values().flatten().any(|i| i.party_id == p.id)).map(|p| p.id).collect();
+        for id in lonely {
+            if let Some(p) = self.by_id.remove(&id) {
+                for member in &p.members {
+                    self.member_of.remove(member);
+                }
+                self.stamp += 1;
+            }
+        }
+        for list in self.invites.values_mut() {
+            list.retain(|i| self.by_id.contains_key(&i.party_id));
+        }
+        self.invites.retain(|_, l| !l.is_empty());
         // A DJ who kept the party's state and then went quiet has gone: the longest-standing member takes over (and has
         // the same time to start writing).
         let gone: Vec<u64> = self.by_id.values().filter(|p| p.beat_ms > 0 && p.members.len() > 1 && now_ms.saturating_sub(p.beat_ms) >= DJ_GONE_MS).map(|p| p.id).collect();
@@ -254,6 +283,7 @@ impl Parties {
                 let id = self.next_id;
                 self.by_id.insert(id, Party::new(id, from));
                 self.member_of.insert(from.to_string(), id);
+                self.seen.insert(from.to_string(), now_ms);
                 id
             }
         };
@@ -290,6 +320,7 @@ impl Parties {
         }
         party.members.push(user.to_string());
         self.member_of.insert(user.to_string(), party_id);
+        self.seen.insert(user.to_string(), now_ms);
         self.invites.remove(user);
         self.touch(party_id);
         Ok(self.view_for(self.by_id.get(&party_id).expect("the party exists")))
@@ -476,6 +507,35 @@ mod tests {
         // Someone already in a party of two or more cannot be invited to another.
         assert_eq!(q.invite("ivy", "hal", 2), Err(PartyError::InviteeBusy));
         assert_eq!(q.invite("gus", "hal", 2), Err(PartyError::AlreadyMember));
+    }
+
+    #[test]
+    fn a_member_who_is_not_heard_from_leaves_the_party_and_the_dj_role_passes() {
+        let mut p = party_of_three();
+        p.heard_from("bob", PARTY_MEMBER_GONE_MS);
+        p.heard_from("cara", PARTY_MEMBER_GONE_MS);
+        let (view, _) = p.sync_of("bob", PARTY_MEMBER_GONE_MS + 10).unwrap();
+        assert_eq!((view.leader.as_str(), view.members.clone()), ("bob", vec!["bob".to_string(), "cara".into()]));
+        assert!(p.party_of("alice").is_none());
+        // Back after days: gone first, and only then heard again.
+        assert!(p.heard_from("bob", 100 * PARTY_MEMBER_GONE_MS));
+        assert!(p.party_of("bob").is_none() && p.party_of("cara").is_none());
+        assert!(p.invite("dan", "cara", 100 * PARTY_MEMBER_GONE_MS + 1).is_ok(), "nobody is stuck in the old party");
+    }
+
+    #[test]
+    fn a_party_of_one_with_nobody_invited_ends() {
+        let mut p = Parties::default();
+        p.invite("alice", "bob", 0).unwrap();
+        p.heard_from("alice", INVITE_TTL_MS - 1);
+        assert!(p.party_of("alice").is_some(), "she waits for an answer");
+        assert!(p.heard_from("alice", INVITE_TTL_MS), "and it is a change");
+        assert!(p.party_of("alice").is_none());
+        let mut q = party_of_three();
+        q.leave("bob");
+        q.leave("cara");
+        q.heard_from("alice", 10);
+        assert!(q.party_of("alice").is_none());
     }
 
     #[test]
