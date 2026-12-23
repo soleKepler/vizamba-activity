@@ -254,9 +254,10 @@ fn internal<E: std::fmt::Display>(e: E) -> ApiError {
     ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
 }
 
-fn user_from(state: &AppState, token: &str) -> ApiResult<String> {
+/// Who a session token belongs to, and the second at which it stops being valid.
+fn session_of(state: &AppState, token: &str) -> ApiResult<(String, u64)> {
     let now = now_ms() / 1000;
-    state.key.verify(token, now).ok_or(ApiError(StatusCode::UNAUTHORIZED, "sign in again"))
+    state.key.verify_with_expiry(token, now).ok_or(ApiError(StatusCode::UNAUTHORIZED, "sign in again"))
 }
 
 fn bearer(headers: &HeaderMap) -> ApiResult<String> {
@@ -265,7 +266,7 @@ fn bearer(headers: &HeaderMap) -> ApiResult<String> {
 }
 
 fn authed(state: &AppState, headers: &HeaderMap) -> ApiResult<String> {
-    let user = user_from(state, &bearer(headers)?)?;
+    let (user, _) = session_of(state, &bearer(headers)?)?;
     // Any request says this person is still there, for their party.
     if state.parties.lock().unwrap().heard_from(&user, now_ms()) {
         party_changed(state);
@@ -1022,20 +1023,23 @@ async fn unblock_user(State(state): State<AppState>, headers: HeaderMap, axum::e
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
-struct WsQuery {
-    session: String,
+// The session comes in the `Authorization` header, like everywhere else: in the address it would end up in proxies' logs.
+async fn ws(State(state): State<AppState>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> ApiResult<Response> {
+    let (user, expires) = session_of(&state, &bearer(&headers)?)?;
+    Ok(upgrade.max_message_size(4096).on_upgrade(move |socket| ws_loop(state, user, expires, socket)))
 }
 
-async fn ws(State(state): State<AppState>, Query(q): Query<WsQuery>, upgrade: WebSocketUpgrade) -> ApiResult<Response> {
-    let user = user_from(&state, &q.session)?;
-    Ok(upgrade.max_message_size(4096).on_upgrade(move |socket| ws_loop(state, user, socket)))
-}
-
-async fn ws_loop(state: AppState, user: String, mut socket: WebSocket) {
+async fn ws_loop(state: AppState, user: String, expires: u64, mut socket: WebSocket) {
     let mut events = state.events.subscribe();
+    // The socket lives no longer than the session that opened it.
+    let over = tokio::time::sleep(Duration::from_secs(expires.saturating_sub(now_ms() / 1000)));
+    tokio::pin!(over);
     loop {
         tokio::select! {
+            _ = &mut over => {
+                let _ = socket.send(Message::Close(None)).await;
+                break;
+            }
             event = events.recv() => match event {
                 Ok(event) => {
                     let event = {

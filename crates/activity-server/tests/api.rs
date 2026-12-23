@@ -152,8 +152,7 @@ async fn bad_presence_is_refused() {
 async fn the_websocket_pushes_others_presence_and_its_end() {
     let s = start().await;
     let (a, b) = (s.login("alice").await, s.login("bob").await);
-    let url = s.base.replace("http://", "ws://") + &format!("/ws?session={a}");
-    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let mut socket = s.socket(&a).await;
     // Alice's own updates are not echoed to her; Bob's are pushed.
     s.put_presence(&a, Service::song("Mine")).await;
     s.put_presence(&b, Service::song("Two")).await;
@@ -169,10 +168,27 @@ async fn the_websocket_pushes_others_presence_and_its_end() {
 }
 
 #[tokio::test]
-async fn the_websocket_needs_a_valid_session() {
+async fn the_websocket_needs_a_valid_session_in_the_header() {
     let s = start().await;
-    let url = s.base.replace("http://", "ws://") + "/ws?session=nonsense";
-    assert!(tokio_tungstenite::connect_async(url).await.is_err());
+    let a = s.login("alice").await;
+    assert!(s.try_socket(Some("nonsense"), "").await.is_err());
+    assert!(s.try_socket(None, "").await.is_err());
+    // A token in the address ends up in proxies' logs, so it is not taken there.
+    assert!(s.try_socket(None, &format!("?session={a}")).await.is_err());
+}
+
+#[tokio::test]
+async fn the_websocket_closes_when_its_session_runs_out() {
+    let config = Config { navidrome_url: fake_navidrome().await, bind: String::new(), data_dir: "unused".into(), session_ttl_secs: 2, client_ip_header: None };
+    let state = AppState::new(config, SessionKey::generate(), db::open_in_memory().unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/activity/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router(state).into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
+    let s = Service { base, http: reqwest::Client::new() };
+    let a = s.login("alice").await;
+    let mut socket = s.socket(&a).await;
+    let end = tokio::time::timeout(std::time::Duration::from_secs(4), socket.next()).await.expect("still open after the session ran out");
+    assert!(matches!(end, None | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))), "{end:?}");
 }
 
 #[tokio::test]
@@ -202,6 +218,23 @@ async fn follows_make_a_feed_of_the_people_you_follow() {
     assert_eq!(s.presence(&a).await.len(), 1);
 }
 
+type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+impl Service {
+    async fn try_socket(&self, session: Option<&str>, query: &str) -> Result<Socket, tokio_tungstenite::tungstenite::Error> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = (self.base.replace("http://", "ws://") + "/ws" + query).into_client_request().unwrap();
+        if let Some(session) = session {
+            request.headers_mut().insert("authorization", format!("Bearer {session}").parse().unwrap());
+        }
+        tokio_tungstenite::connect_async(request).await.map(|(socket, _)| socket)
+    }
+
+    async fn socket(&self, session: &str) -> Socket {
+        self.try_socket(Some(session), "").await.unwrap()
+    }
+}
+
 async fn next_event(socket: &mut (impl futures_util::Stream<Item = Result<tokio_tungstenite::tungstenite::Message, tokio_tungstenite::tungstenite::Error>> + Unpin)) -> Value {
     let msg = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next()).await.unwrap().unwrap().unwrap();
     serde_json::from_str(msg.to_text().unwrap()).unwrap()
@@ -227,9 +260,8 @@ impl Service {
 async fn a_reaction_reaches_only_the_person_playing_the_song() {
     let s = start().await;
     let (a, b) = (s.login("alice").await, s.login("bob").await);
-    let url = |session: &str| s.base.replace("http://", "ws://") + &format!("/ws?session={session}");
-    let (mut ws_b, _) = tokio_tungstenite::connect_async(url(&b)).await.unwrap();
-    let (mut ws_a, _) = tokio_tungstenite::connect_async(url(&a)).await.unwrap();
+    let mut ws_b = s.socket(&b).await;
+    let mut ws_a = s.socket(&a).await;
     s.put_presence(&b, Service::song("Two")).await;
     assert_eq!(next_event(&mut ws_a).await["type"], "presence");
     // Not playing it, yourself, unknown kinds: refused.
@@ -290,9 +322,8 @@ async fn chat_is_rate_limited_per_person() {
 async fn chat_goes_live_to_others_but_not_to_the_writer() {
     let s = start().await;
     let (a, b) = (s.login("alice").await, s.login("bob").await);
-    let url = |session: &str| s.base.replace("http://", "ws://") + &format!("/ws?session={session}");
-    let (mut ws_a, _) = tokio_tungstenite::connect_async(url(&a)).await.unwrap();
-    let (mut ws_b, _) = tokio_tungstenite::connect_async(url(&b)).await.unwrap();
+    let mut ws_a = s.socket(&a).await;
+    let mut ws_b = s.socket(&b).await;
     let id = s.chat(&a, "hello").await.json::<Value>().await.unwrap()["id"].as_i64().unwrap();
     let v = next_event(&mut ws_b).await;
     assert_eq!((v["type"].as_str(), v["message"]["body"].as_str()), (Some("chat"), Some("hello")));
@@ -349,8 +380,7 @@ async fn health_needs_no_login_and_says_only_the_version() {
 async fn listening_along_needs_someone_playing_and_tells_the_host() {
     let s = start().await;
     let (a, b) = (s.login("alice").await, s.login("bob").await);
-    let url = |session: &str| s.base.replace("http://", "ws://") + &format!("/ws?session={session}");
-    let (mut ws_b, _) = tokio_tungstenite::connect_async(url(&b)).await.unwrap();
+    let mut ws_b = s.socket(&b).await;
     // Nobody playing, or yourself: refused.
     assert_eq!(s.http.put(format!("{}/listen/bob", s.base)).bearer_auth(&a).send().await.unwrap().status(), 409);
     assert_eq!(s.http.put(format!("{}/listen/alice", s.base)).bearer_auth(&a).send().await.unwrap().status(), 400);
@@ -372,7 +402,7 @@ async fn listening_along_needs_someone_playing_and_tells_the_host() {
 async fn listeners_are_let_go_when_the_host_stops_or_blocks() {
     let s = start().await;
     let (a, b) = (s.login("alice").await, s.login("bob").await);
-    let (mut ws_a, _) = tokio_tungstenite::connect_async(s.base.replace("http://", "ws://") + &format!("/ws?session={a}")).await.unwrap();
+    let mut ws_a = s.socket(&a).await;
     s.put_presence(&b, Service::song("Two")).await;
     assert_eq!(next_event(&mut ws_a).await["type"], "presence");
     s.http.put(format!("{}/listen/bob", s.base)).bearer_auth(&a).send().await.unwrap();
@@ -425,7 +455,7 @@ async fn a_chat_reply_is_pushed_live_with_its_reference() {
     let s = start().await;
     let (a, b) = (s.login("alice").await, s.login("bob").await);
     let id = s.chat(&a, "first").await.json::<Value>().await.unwrap()["id"].as_i64().unwrap();
-    let (mut ws_a, _) = tokio_tungstenite::connect_async(s.base.replace("http://", "ws://") + &format!("/ws?session={a}")).await.unwrap();
+    let mut ws_a = s.socket(&a).await;
     s.http.post(format!("{}/chat", s.base)).bearer_auth(&b).json(&json!({"body": "second", "reply_to": id})).send().await.unwrap();
     let v = next_event(&mut ws_a).await;
     assert_eq!((v["type"].as_str(), v["message"]["reply"]["body"].as_str()), (Some("chat"), Some("first")));
@@ -1088,8 +1118,7 @@ async fn a_blocked_person_no_longer_reads_the_blockers_chat_or_reacts_to_it() {
     let (a, b) = (s.login("alice").await, s.login("bob").await);
     let before = s.say(&a, "before the block", None).await;
     assert_eq!(s.put_to(&a, "/blocks/bob").await, 204);
-    let url = s.base.replace("http://", "ws://") + &format!("/ws?session={b}");
-    let (mut ws_b, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let mut ws_b = s.socket(&b).await;
     s.say(&a, "after the block", None).await;
     assert!(s.messages(&b).await.is_empty(), "blocking works both ways");
     nothing_more(&mut ws_b).await;
@@ -1133,8 +1162,7 @@ async fn a_quote_never_shows_a_blocked_persons_words() {
     let s = start().await;
     let (a, b, c) = (s.login("alice").await, s.login("bob").await, s.login("cara").await);
     assert_eq!(s.put_to(&a, "/blocks/bob").await, 204);
-    let url = s.base.replace("http://", "ws://") + &format!("/ws?session={a}");
-    let (mut ws_a, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let mut ws_a = s.socket(&a).await;
     let rude = s.say(&b, "something rude", None).await;
     s.say(&c, "answering bob", Some(rude)).await;
     let live = next_event(&mut ws_a).await;

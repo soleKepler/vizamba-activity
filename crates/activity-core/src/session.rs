@@ -40,6 +40,11 @@ impl SessionKey {
 
     /// The user a token belongs to, if its signature is good and it has not expired.
     pub fn verify(&self, token: &str, now_secs: u64) -> Option<String> {
+        self.verify_with_expiry(token, now_secs).map(|(user, _)| user)
+    }
+
+    /// The same, with the second at which the token stops being valid.
+    pub fn verify_with_expiry(&self, token: &str, now_secs: u64) -> Option<(String, u64)> {
         let (payload, sig) = token.split_once('.')?;
         let sig = B64.decode(sig).ok()?;
         let mut mac = self.mac();
@@ -47,7 +52,8 @@ impl SessionKey {
         mac.verify_slice(&sig).ok()?; // constant time
         let text = String::from_utf8(B64.decode(payload).ok()?).ok()?;
         let (exp, user) = text.split_once(':')?;
-        (exp.parse::<u64>().ok()? > now_secs && !user.is_empty()).then(|| user.to_string())
+        let exp = exp.parse::<u64>().ok()?;
+        (exp > now_secs && !user.is_empty()).then(|| (user.to_string(), exp))
     }
 }
 
