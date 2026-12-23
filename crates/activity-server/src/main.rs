@@ -35,6 +35,35 @@ fn health_check() -> bool {
     answer.starts_with("HTTP/1.1 200")
 }
 
+/// `--remove-user NAME` and `--rename-user OLD NEW`, for when an account is deleted or renamed on the music server. Works
+/// on the database in `DATA_DIR`, needs nothing else, and makes nothing that is not there. Gives the exit code.
+fn manage_users(args: &[String]) -> i32 {
+    let path = std::path::PathBuf::from(std::env::var("DATA_DIR").unwrap_or_else(|_| "data".into())).join("activity.db");
+    if !path.is_file() {
+        eprintln!("soundera-activity: there is no database at {} (set DATA_DIR to the service's data folder)", path.display());
+        return 1;
+    }
+    let done = db::open(&path).map_err(|e| format!("the database: {e}")).and_then(|conn| match args {
+        [command, name] if command == "--remove-user" => match db::remove_user(&conn, name).map_err(|e| format!("the database: {e}"))? {
+            Some(others) if others.is_empty() => Ok(format!("removed {name}")),
+            Some(others) => Ok(format!("removed {name}; other spellings are still there: {}", others.join(", "))),
+            None => Err(format!("there is no user {name} (names are exact here)")),
+        },
+        [command, old, new] if command == "--rename-user" => db::rename_user(&conn, old, new).map(|()| format!("renamed {old} to {new}")),
+        _ => Err("usage: --remove-user NAME, or --rename-user OLD NEW".to_string()),
+    });
+    match done {
+        Ok(words) => {
+            println!("{words}. Restart the service so that it forgets what it holds in memory.");
+            0
+        }
+        Err(words) => {
+            eprintln!("soundera-activity: {words}");
+            1
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     match std::env::args().nth(1).as_deref() {
@@ -42,6 +71,7 @@ async fn main() {
             println!("soundera-activity {}", env!("CARGO_PKG_VERSION"));
             return;
         }
+        Some("--remove-user") | Some("--rename-user") => std::process::exit(manage_users(&std::env::args().skip(1).collect::<Vec<_>>())),
         Some("--health") => std::process::exit(if health_check() { 0 } else { 1 }),
         Some("--verify") => {
             // soundera-activity --verify FILE SIGNATURE_FILE: prints the signed comment and exits 0 when the file is
@@ -80,7 +110,7 @@ async fn main() {
             return;
         }
         Some("--help") | Some("-h") => {
-            println!("soundera-activity {}\n\nA companion service for SoundEra: live presence, follows, reactions, chat.\nConfigured with environment variables: NAVIDROME_URL (required), BIND, DATA_DIR, RUST_LOG, UPDATE_CHECK (off to stop the daily look for a newer version).\n\n  --health   ask the running service whether it is well (exit code 0 or 1)\n  --version  print the version\n  --check-update  say whether a newer version exists\n  --verify FILE SIG  check a downloaded release file against its signature\n\nSee https://github.com/ennuiLife/SoundEra-Activity", env!("CARGO_PKG_VERSION"));
+            println!("soundera-activity {}\n\nA companion service for SoundEra: live presence, follows, reactions, chat.\nConfigured with environment variables: NAVIDROME_URL (required), BIND, DATA_DIR, CLIENT_IP_HEADER (the header a reverse proxy puts each client address in), RUST_LOG, UPDATE_CHECK (off to stop the daily look for a newer version).\n\n  --health   ask the running service whether it is well (exit code 0 or 1)\n  --version  print the version\n  --check-update  say whether a newer version exists\n  --verify FILE SIG  check a downloaded release file against its signature\n  --remove-user NAME  delete everything kept about a person (uses DATA_DIR)\n  --rename-user OLD NEW  move a person's data to a new name (uses DATA_DIR)\n\nSee https://github.com/ennuiLife/SoundEra-Activity", env!("CARGO_PKG_VERSION"));
             return;
         }
         Some(other) => {

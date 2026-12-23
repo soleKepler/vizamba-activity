@@ -171,6 +171,59 @@ pub fn merge_users(conn: &Connection, from: &str, into: &str) -> rusqlite::Resul
     tx.commit()
 }
 
+/// Every other place that names a user.
+const ALSO_NAMED: [(&str, &str); 2] = [("messages", "from_user"), ("messages", "to_user")];
+
+/// Removes what is stored under `name` (and under spellings of it that are nobody's), so that someone who gets the name
+/// later starts with nothing. `None` when there is no such user; else the other users spelled alike, who are kept.
+pub fn remove_user(conn: &Connection, name: &str) -> rusqlite::Result<Option<Vec<String>>> {
+    let tx = conn.unchecked_transaction()?;
+    if tx.execute("DELETE FROM users WHERE name = ?1", params![name])? == 0 {
+        return Ok(None);
+    }
+    for (table, column) in RELATIONS.into_iter().chain(ALSO_NAMED).chain(OWNED.map(|t| (t, "user"))) {
+        remove_nobodys(&tx, table, column, name)?;
+    }
+    tx.execute("DELETE FROM message_reactions WHERE message_id NOT IN (SELECT id FROM messages)", [])?;
+    let others = spellings(&tx, name)?;
+    tx.commit()?;
+    Ok(Some(others))
+}
+
+/// Deletes the rows of `table` that name, in any spelling of `name`, someone who is not a user.
+fn remove_nobodys(conn: &Connection, table: &str, column: &str, name: &str) -> rusqlite::Result<usize> {
+    conn.execute(&format!("DELETE FROM {table} WHERE {column} = ?1 COLLATE NOCASE AND {column} NOT IN (SELECT name FROM users)"), params![name])
+}
+
+/// Gives `old`'s data the name `new`, which must not be in use. The words say why not.
+pub fn rename_user(conn: &Connection, old: &str, new: &str) -> Result<(), String> {
+    let failed = |e: rusqlite::Error| format!("the database: {e}");
+    if new.trim() != new || new.is_empty() || new.chars().count() > 128 || new.chars().any(char::is_control) {
+        return Err("that is not a user name".into());
+    }
+    if user_since(conn, old).map_err(failed)?.is_none() {
+        return Err(format!("there is no user {old}"));
+    }
+    let taken = || format!("{new} already has data here; remove it first (--remove-user)");
+    let in_use = spellings(conn, new).map_err(failed)?;
+    if in_use.iter().any(|s| s == new || s != old) {
+        return Err(taken());
+    }
+    if !old.eq_ignore_ascii_case(new) {
+        for table in OWNED {
+            if conn.prepare(&format!("SELECT 1 FROM {table} WHERE user = ?1 COLLATE NOCASE")).and_then(|mut s| s.exists(params![new])).map_err(failed)? {
+                return Err(taken());
+            }
+        }
+    }
+    merge_users(conn, old, new).map_err(failed)?;
+    // What older versions left under other spellings of the old name must not wait for whoever gets it next.
+    for table in OWNED {
+        remove_nobodys(conn, table, "user", old).map_err(failed)?;
+    }
+    adopt_blocks(conn, new).map_err(failed)
+}
+
 pub fn share_presence(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
     conn.query_row("SELECT share_presence FROM users WHERE name = ?1", params![name], |r| r.get::<_, i64>(0)).map(|v| v != 0).or_else(|e| match e {
         rusqlite::Error::QueryReturnedNoRows => Ok(true),
