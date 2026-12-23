@@ -1331,3 +1331,22 @@ async fn an_odd_tag_is_cleaned_instead_of_refusing_the_whole_call() {
     assert_eq!(s.messages(&b).await[0]["body"], "Song name");
     assert_eq!(s.post_json(&a, "/chat", json!({"body": "typed\tby hand", "to": "bob"})).await.status(), 400, "what a person types is still checked");
 }
+
+#[tokio::test]
+async fn a_long_queue_with_long_names_is_still_a_party_state() {
+    let s = start().await;
+    let (a, _b) = (s.login("alice").await, s.login("bob").await);
+    s.put_to(&a, "/follows/bob").await;
+    assert_eq!(s.put_to(&a, "/party/invite/bob").await, 204);
+    let put = |state: Value| s.call(reqwest::Method::PUT, "/party/sync", &a, Some(state));
+    // Forty songs with long names in another script are about 30 KB.
+    let long = "я".repeat(120);
+    let songs: Vec<Value> = (0..40).map(|i| json!({"id": format!("s{i}"), "title": long, "artist": long})).collect();
+    let state = json!({"next": songs});
+    assert!(serde_json::to_vec(&state).unwrap().len() > 17 * 1024);
+    assert_eq!(put(state).await.status(), 200);
+    // There is still an end, and it is said in words.
+    let too_big = put(json!({"next": "x".repeat(70 * 1024)})).await;
+    assert_eq!(too_big.status(), 413);
+    assert_eq!(too_big.json::<Value>().await.unwrap()["error"], "the party's state is too big");
+}

@@ -214,7 +214,7 @@ pub fn router(state: AppState) -> Router {
         .route("/activity/v1/party/invites/{id}", axum::routing::delete(party_decline))
         .route("/activity/v1/party/leader/{user}", put(party_set_leader))
         .route("/activity/v1/party/members/{user}", axum::routing::delete(party_kick))
-        .route("/activity/v1/party/sync", get(party_sync_get).put(party_sync_put))
+        .route("/activity/v1/party/sync", get(party_sync_get).put(party_sync_put).layer(DefaultBodyLimit::max(activity_core::party::MAX_SYNC_BYTES + 16 * 1024)))
         .route("/activity/v1/time", get(service_time))
         .route("/activity/v1/pair/{id}", get(pair_get).put(pair_put))
         .route("/activity/v1/devices", get(list_devices))

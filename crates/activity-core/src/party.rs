@@ -13,7 +13,7 @@ pub const SYNC_PROTOCOL: u32 = 2;
 /// A DJ who has written the party's state and then not for this long has gone: the next member takes over.
 pub const DJ_GONE_MS: u64 = 20_000;
 /// The biggest party state a DJ may write.
-pub const MAX_SYNC_BYTES: usize = 12 * 1024;
+pub const MAX_SYNC_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartyView {
