@@ -1,6 +1,9 @@
 use activity_core::SessionKey;
 use activity_server::{config::Config, db, router, AppState};
-use std::{net::SocketAddr, os::unix::fs::PermissionsExt};
+use std::{future::IntoFuture, net::SocketAddr, os::unix::fs::PermissionsExt};
+
+/// How long open requests get to finish when the service is asked to stop (`docker stop` kills after 10 s).
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn load_or_create_key(dir: &std::path::Path) -> std::io::Result<SessionKey> {
     let path = dir.join("session.key");
@@ -127,8 +130,32 @@ async fn main() {
         });
     }
     tracing::info!("SoundEra Activity {} is listening on {bind}, data in {}", env!("CARGO_PKG_VERSION"), config_dir.display());
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; })
-        .await
-        .expect("serve");
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let asked = shutdown_asked();
+    tokio::spawn(async move {
+        asked.await;
+        let _ = stop.send(true);
+    });
+    let mut serving = stopped.clone();
+    let mut waiting = stopped;
+    let serve = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(async move { let _ = serving.wait_for(|s| *s).await; });
+    tokio::select! {
+        r = serve.into_future() => r.expect("serve"),
+        // Requests that wait for something (and WebSockets) would hold the process for much longer than it has.
+        _ = async move { let _ = waiting.wait_for(|s| *s).await; tokio::time::sleep(SHUTDOWN_GRACE).await } => tracing::info!("stopping; requests still waiting were cut off"),
+    }
+}
+
+/// Ends when the service is asked to stop: Ctrl+C, or the SIGTERM that `docker stop` and systemd send. As process 1 in
+/// a container, a signal nobody listens for is ignored. The listening starts at once, not when it is first waited for.
+fn shutdown_asked() -> impl std::future::Future<Output = ()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate()).expect("signal handler");
+    let mut int = signal(SignalKind::interrupt()).expect("signal handler");
+    async move {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+    }
 }
