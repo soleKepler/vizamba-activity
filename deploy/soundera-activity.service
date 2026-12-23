@@ -8,6 +8,9 @@ Wants=network-online.target
 Environment=NAVIDROME_URL=http://127.0.0.1:4533
 Environment=BIND=127.0.0.1:4540
 Environment=DATA_DIR=/var/lib/soundera-activity
+# The header the reverse proxy puts each client's address in (see Caddyfile and nginx.conf, which set it).
+# Remove this line if your proxy does not set it: a client could then name any address.
+Environment=CLIENT_IP_HEADER=X-Real-IP
 ExecStart=/usr/local/bin/soundera-activity
 Restart=on-failure
 RestartSec=3

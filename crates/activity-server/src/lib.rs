@@ -26,7 +26,13 @@ use std::{
 };
 use tokio::sync::broadcast;
 
-const LOGIN_FAILS_MAX: u32 = 5;
+/// Wrong logins one address may make for one name in a minute.
+const LOGIN_FAILS_PER_PAIR: u32 = 5;
+/// Wrong logins one address may make in a minute, for all names together.
+const LOGIN_FAILS_PER_ADDRESS: u32 = 20;
+/// Wrong logins all addresses together may make for one name in a minute: a ceiling against guessing from many places.
+/// It is high, so that one stranger cannot keep the owner of the name out.
+const LOGIN_FAILS_PER_NAME: u32 = 50;
 const LOGIN_WINDOW: Duration = Duration::from_secs(60);
 /// A pairing (one device handing its login to another, see `pair_put`) waits this long to be picked up.
 const PAIR_TTL: Duration = Duration::from_secs(5 * 60);
@@ -147,16 +153,36 @@ impl AppState {
         named.and_then(|v| v.rsplit(',').next()).and_then(|v| v.trim().parse().ok()).unwrap_or(peer.ip())
     }
 
-    fn too_many_fails(&self, who: &str) -> bool {
+    /// Counts one try under each of `limits` before it is made (so tries made at once all count), or none of them when
+    /// any is already full.
+    fn take_tries(&self, limits: &[(String, u32)]) -> bool {
         let mut fails = self.fails.lock().unwrap();
         fails.retain(|_, (_, at)| at.elapsed() < LOGIN_WINDOW);
-        fails.get(who).is_some_and(|(n, _)| *n >= LOGIN_FAILS_MAX)
+        if limits.iter().any(|(key, max)| fails.get(key).is_some_and(|(n, _)| n >= max)) {
+            return false;
+        }
+        for (key, _) in limits {
+            fails.entry(key.clone()).or_insert((0, Instant::now())).0 += 1;
+        }
+        true
     }
 
-    fn note_fail(&self, who: &str) {
+    /// Takes back the count of a try that turned out not to be a wrong one.
+    fn give_back_tries(&self, limits: &[(String, u32)]) {
         let mut fails = self.fails.lock().unwrap();
-        let e = fails.entry(who.to_string()).or_insert((0, Instant::now()));
-        e.0 += 1;
+        for (key, _) in limits {
+            if let Some(entry) = fails.get_mut(key) {
+                entry.0 = entry.0.saturating_sub(1);
+            }
+        }
+    }
+}
+
+/// What the login limits count as one client: an IPv4 address, or an IPv6 /64 (one household or server has them all).
+fn limit_address(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip.to_canonical() {
+        std::net::IpAddr::V6(v6) => std::net::Ipv6Addr::from(u128::from(v6) & (!0u128 << 64)).into(),
+        v4 => v4,
     }
 }
 
@@ -261,17 +287,20 @@ async fn login(State(state): State<AppState>, ConnectInfo(peer): ConnectInfo<Soc
         (None, None, Some(p)) if !p.is_empty() => Credentials::Password(p),
         _ => return Err(ApiError(StatusCode::BAD_REQUEST, "send token and salt, or a password")),
     };
-    let (ip_key, user_key) = (format!("ip:{}", state.client_ip(peer, &headers)), format!("user:{}", user.to_lowercase()));
-    if state.too_many_fails(&ip_key) || state.too_many_fails(&user_key) {
+    let address = limit_address(state.client_ip(peer, &headers));
+    let name = user.to_lowercase();
+    let limits = [(format!("pair-login:{address} {name}"), LOGIN_FAILS_PER_PAIR), (format!("ip:{address}"), LOGIN_FAILS_PER_ADDRESS), (format!("user:{name}"), LOGIN_FAILS_PER_NAME)];
+    if !state.take_tries(&limits) {
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too many tries, wait a minute"));
     }
-    match navidrome::verify(&state.http, &state.config.navidrome_url, &user, &credentials).await {
+    // The try is counted before Navidrome is asked; a request that is dropped meanwhile stays counted.
+    let verdict = navidrome::verify(&state.http, &state.config.navidrome_url, &user, &credentials).await;
+    if !matches!(verdict, Verdict::Refused) {
+        state.give_back_tries(&limits);
+    }
+    match verdict {
         Verdict::Good => {}
-        Verdict::Refused => {
-            state.note_fail(&ip_key);
-            state.note_fail(&user_key);
-            return Err(ApiError(StatusCode::UNAUTHORIZED, "the server did not accept that login"));
-        }
+        Verdict::Refused => return Err(ApiError(StatusCode::UNAUTHORIZED, "the server did not accept that login")),
         Verdict::Unavailable => return Err(ApiError(StatusCode::BAD_GATEWAY, "the music server could not be reached")),
     }
     let now = now_ms() / 1000;

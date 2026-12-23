@@ -1161,3 +1161,93 @@ async fn nobody_can_bring_a_blocked_pair_into_one_party() {
     assert_eq!(s.put_to(&b, &format!("/party/accept/{id}")).await, 404);
     assert_eq!(s.get_json(&a, "/party").await["party"]["members"], json!(["cara", "alice"]));
 }
+
+/// A service behind a proxy that names each client in `X-Forwarded-For`, with a Navidrome that takes its time and counts
+/// how often it is asked.
+async fn start_behind_proxy() -> (Service, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = asked.clone();
+    let app = Router::new().route(
+        "/rest/ping",
+        get(move |Query(q): Query<HashMap<String, String>>| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let ok = q.get("p").is_some_and(|p| p == "secret");
+                Json(json!({"subsonic-response": {"status": if ok { "ok" } else { "failed" }}}))
+            }
+        }),
+    );
+    let navidrome = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let navidrome_url = format!("http://{}", navidrome.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(navidrome, app).await.unwrap() });
+    let config = Config { navidrome_url, bind: String::new(), data_dir: "unused".into(), session_ttl_secs: 3600, client_ip_header: Some("x-forwarded-for".into()) };
+    let state = AppState::new(config, SessionKey::generate(), db::open_in_memory().unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/activity/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router(state).into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
+    (Service { base, http: reqwest::Client::new() }, asked)
+}
+
+impl Service {
+    async fn try_login(&self, from: &str, user: &str, password: &str) -> u16 {
+        let request = self.http.post(format!("{}/login", self.base)).header("x-forwarded-for", from);
+        request.json(&json!({"user": user, "password": password})).send().await.unwrap().status().as_u16()
+    }
+}
+
+#[tokio::test]
+async fn wrong_tries_from_elsewhere_do_not_lock_the_owner_out() {
+    let (s, _) = start_behind_proxy().await;
+    for _ in 0..5 {
+        assert_eq!(s.try_login("203.0.113.7", "alice", "bad").await, 401);
+    }
+    assert_eq!(s.try_login("203.0.113.7", "alice", "secret").await, 429, "the guesser waits");
+    for _ in 0..30 {
+        assert_eq!(s.try_login("203.0.113.7", "alice", "bad").await, 429, "and refused tries are not counted against anyone");
+    }
+    assert_eq!(s.try_login("198.51.100.2", "alice", "secret").await, 200, "alice, at home, does not");
+}
+
+#[tokio::test]
+async fn one_address_cannot_try_name_after_name() {
+    let (s, _) = start_behind_proxy().await;
+    for n in 0..20 {
+        assert_eq!(s.try_login("203.0.113.7", &format!("name{n}"), "bad").await, 401);
+    }
+    assert_eq!(s.try_login("203.0.113.7", "another", "bad").await, 429);
+    assert_eq!(s.try_login("198.51.100.2", "another", "secret").await, 200);
+}
+
+#[tokio::test]
+async fn guessing_one_name_from_many_addresses_ends_at_a_ceiling() {
+    let (s, _) = start_behind_proxy().await;
+    // A whole /64 of IPv6 is one address: its owner has as many as they like.
+    for n in 0..5 {
+        assert_eq!(s.try_login(&format!("2001:db8:1:1::{n}"), "bob", "bad").await, 401);
+    }
+    assert_eq!(s.try_login("2001:db8:1:1::ffff", "bob", "bad").await, 429);
+    for n in 0..45 {
+        assert_eq!(s.try_login(&format!("203.0.113.{}", n / 5), "bob", "bad").await, 401);
+    }
+    assert_eq!(s.try_login("198.51.100.99", "bob", "secret").await, 429);
+}
+
+#[tokio::test]
+async fn parallel_guesses_are_counted_before_navidrome_is_asked_and_good_logins_cost_nothing() {
+    let (s, asked) = start_behind_proxy().await;
+    for _ in 0..30 {
+        assert_eq!(s.try_login("198.51.100.2", "alice", "secret").await, 200);
+    }
+    asked.store(0, std::sync::atomic::Ordering::SeqCst);
+    let guesses: Vec<_> = (0..60)
+        .map(|_| {
+            let s = Service { base: s.base.clone(), http: s.http.clone() };
+            tokio::spawn(async move { s.try_login("203.0.113.7", "alice", "bad").await })
+        })
+        .collect();
+    for guess in guesses {
+        assert!([401, 429].contains(&guess.await.unwrap()));
+    }
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 5);
+}

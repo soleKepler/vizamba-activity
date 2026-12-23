@@ -9,6 +9,9 @@ services:
     environment:
       # Where Navidrome listens, as seen from this container.
       NAVIDROME_URL: http://navidrome:4533
+      # The header the reverse proxy puts each client's address in (see Caddyfile and nginx.conf, which set it).
+      # Remove this line if your proxy does not set it: a client could then name any address.
+      CLIENT_IP_HEADER: X-Real-IP
     volumes:
       - activity-data:/data
     ports:
