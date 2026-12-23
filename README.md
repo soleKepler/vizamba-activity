@@ -66,16 +66,19 @@ any distribution) and a `SHA256SUMS` file.
 VERSION="$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/ennuiLife/SoundEra-Activity/releases/latest | sed 's#.*/##')"
 echo "$VERSION"   # for example v0.3.0. To install a particular version instead: VERSION=v0.3.0
 BASE=https://github.com/ennuiLife/SoundEra-Activity/releases/download/$VERSION
-curl -LO $BASE/soundera-activity-$VERSION-linux-x86_64.tar.gz
-curl -LO $BASE/soundera-activity-$VERSION-linux-x86_64.tar.gz.minisig
-curl -LO $BASE/SHA256SUMS
-sha256sum -c SHA256SUMS            # must say: OK
-tar xzf soundera-activity-$VERSION-linux-x86_64.tar.gz
+FILE=soundera-activity-$VERSION-linux-x86_64.tar.gz
+curl -LO $BASE/$FILE
+curl -LO $BASE/$FILE.minisig
+# Check the signature BEFORE unpacking anything. minisign is in most distributions (for example: apt install minisign).
+minisign -Vm $FILE -P RWSxvwYiiiQcQQMP9+Pl6QpJi5DVfg8ibrI1Ms4Y2eOx6qD1/xQ8ta4/
+# It must succeed, and its "Trusted comment" must be: version:$VERSION file:$FILE
+tar xzf $FILE
 sudo install -m 755 soundera-activity-$VERSION-linux-x86_64/soundera-activity /usr/local/bin/
 soundera-activity --version
-soundera-activity --verify soundera-activity-$VERSION-linux-x86_64.tar.gz soundera-activity-$VERSION-linux-x86_64.tar.gz.minisig
-# must print: version:$VERSION file:soundera-activity-$VERSION-linux-x86_64.tar.gz   (the signature, see Updates)
 ```
+
+If the check fails, install nothing. (The program's own `--verify` is for [updates](#updates): a program you have not
+checked yet cannot vouch for itself. The release's `SHA256SUMS` only finds a damaged download, not a forged one.)
 
 The tarball also holds the `deploy/` folder with the service file and proxy examples used below.
 
