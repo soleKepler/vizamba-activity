@@ -47,6 +47,13 @@ const MAX_SECRET: usize = 512;
 const MAX_AVATAR_UPLOAD: usize = 4 * 1024 * 1024;
 /// The side of the stored square picture.
 const AVATAR_SIDE: u32 = 256;
+/// The most pixels an uploaded picture may have (4096 x 4096): what it takes in memory depends on this, not on the size
+/// of the file. SoundEra sends 512 x 512.
+const MAX_AVATAR_PIXELS: u64 = 4096 * 4096;
+/// The most memory the picture decoder may take.
+const MAX_AVATAR_ALLOC: u64 = 128 * 1024 * 1024;
+/// How many pictures are decoded at once; the others wait their turn.
+const AVATAR_AT_ONCE: usize = 2;
 
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
@@ -119,6 +126,7 @@ pub struct AppState {
     fails: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
     chat_times: Arc<Mutex<HashMap<String, Vec<u64>>>>,
     reaction_times: Arc<Mutex<HashMap<String, Vec<u64>>>>,
+    avatar_jobs: Arc<tokio::sync::Semaphore>,
     /// Who listens along with whom: listener -> host. In memory, like presence.
     listens: Arc<Mutex<HashMap<String, String>>>,
     /// Parties and their invitations. In memory, like presence.
@@ -138,7 +146,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(config: Config, key: SessionKey, db: rusqlite::Connection) -> AppState {
         let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build().expect("http client");
-        AppState { config: Arc::new(config), key, db: Arc::new(Mutex::new(db)), board: Arc::default(), events: broadcast::channel(256).0, http, fails: Arc::default(), chat_times: Arc::default(), reaction_times: Arc::default(), listens: Arc::default(), parties: Arc::default(), pairs: Arc::default(), devices: Arc::default(), bell: Arc::default(), sync_waits: Arc::default(), told_update: Arc::default() }
+        AppState { config: Arc::new(config), key, db: Arc::new(Mutex::new(db)), board: Arc::default(), events: broadcast::channel(256).0, http, fails: Arc::default(), chat_times: Arc::default(), reaction_times: Arc::default(), avatar_jobs: Arc::new(tokio::sync::Semaphore::new(AVATAR_AT_ONCE)), listens: Arc::default(), parties: Arc::default(), pairs: Arc::default(), devices: Arc::default(), bell: Arc::default(), sync_waits: Arc::default(), told_update: Arc::default() }
     }
 
     /// The address a request really comes from. Behind a reverse proxy every connection comes from the proxy, so the limits on
@@ -872,14 +880,20 @@ async fn get_profile(State(state): State<AppState>, headers: HeaderMap, axum::ex
 /// Turn an uploaded picture (PNG or JPEG, any size up to the limits) into a small square PNG, or say why not.
 fn make_avatar(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
     use image::{ImageFormat, ImageReader};
-    let mut reader = ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|_| "that is not a picture")?;
+    let open = || ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|_| "that is not a picture");
+    let mut reader = open()?;
     if !matches!(reader.format(), Some(ImageFormat::Png) | Some(ImageFormat::Jpeg)) {
         return Err("only PNG and JPEG pictures are accepted");
+    }
+    // The size is in the picture's header, so it is known before anything is made of it.
+    let (w, h) = open()?.into_dimensions().map_err(|_| "that picture could not be read")?;
+    if u64::from(w) * u64::from(h) > MAX_AVATAR_PIXELS {
+        return Err("that picture is too large");
     }
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(256 * 1024 * 1024);
+    limits.max_alloc = Some(MAX_AVATAR_ALLOC);
     reader.limits(limits);
     let picture = reader.decode().map_err(|_| "that picture could not be read")?;
     let (w, h) = (picture.width(), picture.height());
@@ -897,7 +911,16 @@ fn make_avatar(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
 /// Set your own picture: send a PNG or JPEG as the request body (up to 4 MB).
 async fn put_avatar(State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes) -> ApiResult<StatusCode> {
     let user = authed(&state, &headers)?;
-    let png = make_avatar(&body).map_err(|m| ApiError(StatusCode::BAD_REQUEST, m))?;
+    // Decoding and resizing take a while: not on the threads that answer everyone else. The permit goes with the work, so
+    // a request that is given up still counts until its picture is done.
+    let permit = state.avatar_jobs.clone().acquire_owned().await.map_err(internal)?;
+    let png = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        make_avatar(&body)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|m| ApiError(StatusCode::BAD_REQUEST, m))?;
     let conn = state.db.lock().unwrap();
     db::touch_user(&conn, &user, now_ms() / 1000).map_err(internal)?;
     db::put_avatar(&conn, &user, &png, now_ms()).map_err(internal)?;
@@ -1379,23 +1402,35 @@ async fn put_listening(State(state): State<AppState>, headers: HeaderMap, Json(l
 async fn get_mixes(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<MixDate>) -> ApiResult<Json<serde_json::Value>> {
     let user = authed(&state, &headers)?;
     check_date(&q.date)?;
-    let heard = |json: &str| serde_json::from_str::<Vec<mixes::Heard>>(json).unwrap_or_default();
-    let conn = state.db.lock().unwrap();
-    let share = db::share_mixes(&conn, &user).map_err(internal)?;
-    let mine = db::listening(&conn, &user).map_err(internal)?;
-    let recent = db::recent_songs(&conn, &user, &q.date).map_err(internal)?;
-    let (mut candidates, songs) = db::day_list(&conn, &user, &q.date).map_err(internal)?;
-    // Made once, when this person's listening of today is in, and the same for every device after that.
-    if let (true, None, Some((listened, mine))) = (share, &candidates, &mine) {
-        if listened == &q.date {
-            let others: Vec<_> = db::others_listening(&conn, &user).map_err(internal)?.iter().map(|j| heard(j)).collect();
-            let picked = mixes::others_picks(&heard(mine), &others, &recent, DAY_CANDIDATES, &mut StdRng::from_entropy());
-            let json = serde_json::to_string(&picked).map_err(internal)?;
-            db::keep_day(&conn, &user, &q.date, Some(&json), None).map_err(internal)?;
-            candidates = Some(picked);
-        }
+    let (share, mine, recent, mut day, others) = {
+        let conn = state.db.lock().unwrap();
+        let share = db::share_mixes(&conn, &user).map_err(internal)?;
+        let mine = db::listening(&conn, &user).map_err(internal)?;
+        let recent = db::recent_songs(&conn, &user, &q.date).map_err(internal)?;
+        let day = db::day_list(&conn, &user, &q.date).map_err(internal)?;
+        // Made once, when this person's listening of today is in, and the same for every device after that.
+        let wanted = share && day.0.is_none() && mine.as_ref().is_some_and(|m| m.0 == q.date);
+        let others = if wanted { Some(db::others_listening(&conn, &user).map_err(internal)?) } else { None };
+        (share, mine, recent, day, others)
+    };
+    if let (Some(others), Some((_, heard_by_me))) = (others, &mine) {
+        // Reading everyone's history takes a while: not with the database held, nor on the threads that answer.
+        let (heard_by_me, recent) = (heard_by_me.clone(), recent.clone());
+        let picked = tokio::task::spawn_blocking(move || {
+            let heard = |json: &str| serde_json::from_str::<Vec<mixes::Heard>>(json).unwrap_or_default();
+            let others: Vec<_> = others.iter().map(|j| heard(j)).collect();
+            mixes::others_picks(&heard(&heard_by_me), &others, &recent, DAY_CANDIDATES, &mut StdRng::from_entropy())
+        })
+        .await
+        .map_err(internal)?;
+        let json = serde_json::to_string(&picked).map_err(internal)?;
+        let conn = state.db.lock().unwrap();
+        // Another device may have been first: what is stored is what both get.
+        db::keep_day(&conn, &user, &q.date, Some(&json), None).map_err(internal)?;
+        day = db::day_list(&conn, &user, &q.date).map_err(internal)?;
     }
-    let (playlist, written) = db::mix_playlist(&conn, &user, TODAY).map_err(internal)?.map_or((None, None), |(p, w)| (Some(p), w));
+    let (candidates, songs) = day;
+    let (playlist, written) = db::mix_playlist(&state.db.lock().unwrap(), &user, TODAY).map_err(internal)?.map_or((None, None), |(p, w)| (Some(p), w));
     Ok(Json(serde_json::json!({
         "share": share,
         "listened": mine.map(|m| m.0),

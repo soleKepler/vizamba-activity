@@ -1350,3 +1350,15 @@ async fn a_long_queue_with_long_names_is_still_a_party_state() {
     assert_eq!(too_big.status(), 413);
     assert_eq!(too_big.json::<Value>().await.unwrap()["error"], "the party's state is too big");
 }
+
+#[tokio::test]
+async fn a_picture_of_very_many_pixels_is_refused_before_it_is_decoded() {
+    let s = start().await;
+    let a = s.login("alice").await;
+    // A few kilobytes that would open into tens of megabytes.
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageLuma8(image::GrayImage::new(4200, 4200)).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let r = s.http.put(format!("{}/avatar", s.base)).bearer_auth(&a).body(png.into_inner()).send().await.unwrap();
+    assert_eq!(r.status(), 400);
+    assert_eq!(r.json::<Value>().await.unwrap()["error"], "that picture is too large");
+}
