@@ -154,6 +154,15 @@ pub fn user_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
 
 // ---- blocks ----
 
+/// How many people one user can block.
+pub const MAX_BLOCKS: i64 = 500;
+
+/// Is `user`'s block list full (so that `target` cannot be added)?
+pub fn block_list_full(conn: &Connection, user: &str, target: &str) -> rusqlite::Result<bool> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM blocks WHERE blocker = ?1", params![user], |r| r.get(0))?;
+    Ok(count >= MAX_BLOCKS && !is_blocked(conn, user, target)?)
+}
+
 /// Everyone who is hidden from the user `?1`: those they blocked, and those who blocked them. Blocking works both ways.
 const HIDDEN: &str = "SELECT blocked FROM blocks WHERE blocker = ?1 UNION SELECT blocker FROM blocks WHERE blocked = ?1";
 
@@ -191,6 +200,13 @@ pub fn is_blocked(conn: &Connection, blocker: &str, blocked: &str) -> rusqlite::
 /// Record a reaction; the same person reacting the same way to the same song again changes nothing.
 /// Returns whether it was new.
 pub fn add_reaction(conn: &Connection, from: &str, to: &str, song_id: &str, kind: &str, now_ms: u64) -> rusqlite::Result<bool> {
+    use activity_core::social::{REACTION_KEEP_MS, REACTION_REPEAT_MS};
+    conn.execute("DELETE FROM reactions WHERE created_at < ?1", params![now_ms.saturating_sub(REACTION_KEEP_MS) as i64])?;
+    // An older one like it goes, so that this one is a new row: new in the inbox, and sent live.
+    conn.execute(
+        "DELETE FROM reactions WHERE from_user = ?1 AND to_user = ?2 AND song_id = ?3 AND kind = ?4 AND created_at <= ?5",
+        params![from, to, song_id, kind, now_ms.saturating_sub(REACTION_REPEAT_MS) as i64],
+    )?;
     Ok(conn.execute("INSERT OR IGNORE INTO reactions (from_user, to_user, song_id, kind, created_at) VALUES (?1, ?2, ?3, ?4, ?5)", params![from, to, song_id, kind, now_ms as i64])? > 0)
 }
 

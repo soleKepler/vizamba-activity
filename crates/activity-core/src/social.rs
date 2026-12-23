@@ -6,6 +6,13 @@ pub const MAX_CHAT_CHARS: usize = 500;
 /// At most this many chat messages per user in `CHAT_BURST_WINDOW_MS`.
 pub const CHAT_BURST: usize = 5;
 pub const CHAT_BURST_WINDOW_MS: u64 = 10_000;
+/// At most this many song reactions per sender in `REACTION_BURST_WINDOW_MS`.
+pub const REACTION_BURST: usize = 20;
+pub const REACTION_BURST_WINDOW_MS: u64 = 60_000;
+/// How long a reaction is kept (and so how long it stays in an inbox).
+pub const REACTION_KEEP_MS: u64 = 7 * 24 * 3600 * 1000;
+/// The same reaction to the same song again is one reaction within this time, and news after it.
+pub const REACTION_REPEAT_MS: u64 = 3600 * 1000;
 /// Chat history is kept this long: two days. Older messages are removed whenever someone sends or reads the chat.
 pub const CHAT_KEEP_MS: u64 = 2 * 24 * 3600 * 1000;
 
@@ -142,8 +149,17 @@ pub fn clean_chat_body(raw: &str) -> Result<String, &'static str> {
 
 /// Sliding-window limit for one user's chat messages: `times` holds the milliseconds of their recent messages.
 pub fn chat_allowed(times: &mut Vec<u64>, now_ms: u64) -> bool {
-    times.retain(|t| now_ms.saturating_sub(*t) < CHAT_BURST_WINDOW_MS);
-    if times.len() >= CHAT_BURST {
+    burst_allowed(times, now_ms, CHAT_BURST, CHAT_BURST_WINDOW_MS)
+}
+
+/// The same for song reactions.
+pub fn reaction_allowed(times: &mut Vec<u64>, now_ms: u64) -> bool {
+    burst_allowed(times, now_ms, REACTION_BURST, REACTION_BURST_WINDOW_MS)
+}
+
+fn burst_allowed(times: &mut Vec<u64>, now_ms: u64, max: usize, window_ms: u64) -> bool {
+    times.retain(|t| now_ms.saturating_sub(*t) < window_ms);
+    if times.len() >= max {
         return false;
     }
     times.push(now_ms);
@@ -207,9 +223,34 @@ pub fn valid_reaction(kind: &str) -> bool {
         return true;
     }
     match kind.strip_prefix("emoji:") {
-        Some(e) => !e.is_empty() && e.len() <= 32 && e.chars().count() <= 8 && !e.is_ascii() && !e.chars().any(|c| c.is_control() || c.is_whitespace()),
+        Some(e) => e.len() <= 32 && e.chars().count() <= 8 && is_emoji(e),
         None => false,
     }
+}
+
+/// Is every character part of an emoji, with at least one that is a picture? So no words, in any script.
+fn is_emoji(text: &str) -> bool {
+    let mut chars = text.chars().peekable();
+    let mut pictures = 0;
+    while let Some(c) = chars.next() {
+        match c as u32 {
+            // The blocks where emoji are, and the few signs outside them that are shown as emoji.
+            0x1F000..=0x1FAFF | 0x2190..=0x21FF | 0x2300..=0x23FF | 0x25A0..=0x25FF | 0x2600..=0x27BF | 0x2934..=0x2935 | 0x2B00..=0x2BFF => pictures += 1,
+            0xA9 | 0xAE | 0x203C | 0x2049 | 0x2122 | 0x2139 | 0x24C2 | 0x3030 | 0x303D | 0x3297 | 0x3299 => pictures += 1,
+            // Joiner, variation selectors and the tags of a regional flag.
+            0x200D | 0xFE0E | 0xFE0F | 0xE0020..=0xE007F => {}
+            // A keycap: a digit, # or *, drawn in a box.
+            0x23 | 0x2A | 0x30..=0x39 => {
+                chars.next_if_eq(&'\u{fe0f}');
+                if chars.next() != Some('\u{20e3}') {
+                    return false;
+                }
+                pictures += 1;
+            }
+            _ => return false,
+        }
+    }
+    pictures > 0
 }
 
 #[cfg(test)]
@@ -225,5 +266,30 @@ mod reaction_tests {
         assert!(!valid_reaction("emoji:hello"));
         assert!(!valid_reaction("emoji:🎉 x"));
         assert!(!valid_reaction("nope"));
+    }
+
+    #[test]
+    fn every_emoji_the_apps_offer_is_accepted() {
+        let offered = "😀 😃 😄 😁 😆 😅 😂 🤣 🙂 😊 😇 🥰 😍 🤩 😘 😋 😛 😜 🤪 🤔 🤨 😐 😑 😶 🙄 😏 😴 😌 😎 🤓 \
+            🥳 😕 😟 🙁 😮 😲 😳 🥺 😢 😭 😱 😖 😞 😤 😡 🤬 🤯 🥵 🥶 🤢 🤮 🤧 😷 🤒 🤠 🤡 👻 💀 👽 🤖 \
+            👍 👎 👌 ✌️ 🤞 🤟 🤘 🤙 👈 👉 👆 👇 👋 🤚 🖐️ ✋ 👏 🙌 🙏 🤝 💪 🫶 🫡 🤷 🤦 🙋 💃 🕺 🧑‍🎤 🧑‍🎧 \
+            ❤️ 🧡 💛 💚 💙 💜 🖤 🤍 💔 ❣️ 💕 💖 💗 💘 💯 💥 ✨ 🔥 ⭐ 🌟 💫 ⚡ 🌈 ☀️ 🌙 ❄️ ✅ ❌ ❓ ❗ \
+            ⚠️ 🚫 🐶 🐱 🐭 🐹 🐰 🦊 🐻 🐼 🐨 🐯 🦁 🐮 🐷 🐸 🐵 🐔 🐧 🐦 🦄 🐝 🦋 🐢 🐙 🐬 🌸 🌹 🌻 🌲 \
+            🍀 🍁 🍕 🍎 🍌 🍓 🍉 🍑 🥑 🌶️ 🍔 🍟 🌮 🍣 🍩 🍪 🎂 🍫 🍿 ☕ 🍺 🍷 🥂 🍾 🎵 🎶 🎤 🎧 🎸 🎹 \
+            🥁 🎺 🎷 🎻 📻 🎼 🎉 🎊 🎁 🏆 🥇 ⚽ 🏀 🎮 🎲 🚀 ✈️ 🚗 🏠 💡 📱 💻 📷 🔔 🔑 💎 💰 🕯️ 🎈 🪩";
+        for emoji in offered.split_whitespace() {
+            assert!(valid_emoji(emoji), "{emoji} {:?}", emoji.chars().collect::<Vec<_>>());
+        }
+        // Flags, keycaps, skin tones and families, from a keyboard.
+        for emoji in ["🇹🇷", "1️⃣", "#️⃣", "👍🏿", "👩‍👩‍👧‍👦", "🏳️‍🌈", "🏴\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}", "©️"] {
+            assert!(valid_emoji(emoji), "{emoji}");
+        }
+    }
+
+    #[test]
+    fn words_in_any_script_are_not_emoji() {
+        for text in ["Привет", "你好", "こんにちは", "مرحبا", "éé", "∑∑", "ａｂｃ", "“hi”", "…", "🎉hi", "hi🎉", "\u{200d}", "\u{fe0f}", "12", "1"] {
+            assert!(!valid_emoji(text), "{text:?}");
+        }
     }
 }

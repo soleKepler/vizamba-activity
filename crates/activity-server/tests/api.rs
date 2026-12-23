@@ -1251,3 +1251,45 @@ async fn parallel_guesses_are_counted_before_navidrome_is_asked_and_good_logins_
     }
     assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 5);
 }
+
+#[tokio::test]
+async fn reactions_are_rate_limited_per_sender() {
+    let s = start().await;
+    let (a, b) = (s.login("alice").await, s.login("bob").await);
+    s.put_presence(&b, Service::song("Two")).await;
+    for _ in 0..20 {
+        assert_eq!(s.react(&a, "bob", "s1", "fire").await.status(), 204);
+    }
+    assert_eq!(s.react(&a, "bob", "s1", "like").await.status(), 429);
+    s.put_presence(&a, Service::song("One")).await;
+    assert_eq!(s.react(&b, "alice", "s1", "like").await.status(), 204, "others are not held up");
+}
+
+#[test]
+fn a_reaction_counts_again_after_a_while_and_old_ones_are_dropped() {
+    let conn = db::open_in_memory().unwrap();
+    let (hour, day) = (3_600_000u64, 24 * 3_600_000u64);
+    let start = 1_000 * day;
+    let react = |at: u64| db::add_reaction(&conn, "alice", "bob", "s1", "fire", at).unwrap();
+    let inbox = || db::reactions_for(&conn, "bob", 0, 50).unwrap().iter().map(|r| r.created_at_ms).collect::<Vec<_>>();
+    assert!(react(start));
+    assert!(!react(start + hour / 2), "a double tap is one reaction");
+    assert_eq!(inbox(), [start]);
+    assert!(react(start + 2 * hour), "the same song another time is news again");
+    assert_eq!(inbox(), [start + 2 * hour], "still one row");
+    db::add_reaction(&conn, "cara", "bob", "s2", "like", start + 8 * day).unwrap();
+    assert_eq!(inbox(), [start + 8 * day], "the eight day old one is deleted, not only hidden");
+}
+
+#[tokio::test]
+async fn the_block_list_is_bounded() {
+    let s = start().await;
+    let a = s.login("alice").await;
+    assert_eq!(s.put_to(&a, &format!("/blocks/{}", "x".repeat(200))).await, 400);
+    assert_eq!(s.put_to(&a, "/blocks/bad%0Aname").await, 400);
+    for n in 0..500 {
+        assert_eq!(s.put_to(&a, &format!("/blocks/person{n}")).await, 204);
+    }
+    assert_eq!(s.put_to(&a, "/blocks/one-too-many").await, 409);
+    assert_eq!(s.put_to(&a, "/blocks/person1").await, 204, "blocking someone again is not one more");
+}

@@ -118,6 +118,7 @@ pub struct AppState {
     http: reqwest::Client,
     fails: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
     chat_times: Arc<Mutex<HashMap<String, Vec<u64>>>>,
+    reaction_times: Arc<Mutex<HashMap<String, Vec<u64>>>>,
     /// Who listens along with whom: listener -> host. In memory, like presence.
     listens: Arc<Mutex<HashMap<String, String>>>,
     /// Parties and their invitations. In memory, like presence.
@@ -137,7 +138,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(config: Config, key: SessionKey, db: rusqlite::Connection) -> AppState {
         let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build().expect("http client");
-        AppState { config: Arc::new(config), key, db: Arc::new(Mutex::new(db)), board: Arc::default(), events: broadcast::channel(256).0, http, fails: Arc::default(), chat_times: Arc::default(), listens: Arc::default(), parties: Arc::default(), pairs: Arc::default(), devices: Arc::default(), bell: Arc::default(), sync_waits: Arc::default(), told_update: Arc::default() }
+        AppState { config: Arc::new(config), key, db: Arc::new(Mutex::new(db)), board: Arc::default(), events: broadcast::channel(256).0, http, fails: Arc::default(), chat_times: Arc::default(), reaction_times: Arc::default(), listens: Arc::default(), parties: Arc::default(), pairs: Arc::default(), devices: Arc::default(), bell: Arc::default(), sync_waits: Arc::default(), told_update: Arc::default() }
     }
 
     /// The address a request really comes from. Behind a reverse proxy every connection comes from the proxy, so the limits on
@@ -695,6 +696,9 @@ async fn post_reaction(State(state): State<AppState>, headers: HeaderMap, Json(r
     if req.to == user {
         return Err(ApiError(StatusCode::BAD_REQUEST, "you cannot react to yourself"));
     }
+    if !activity_core::social::reaction_allowed(state.reaction_times.lock().unwrap().entry(user.clone()).or_default(), now_ms()) {
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too many reactions, wait a minute"));
+    }
     let playing_it = state.board.lock().unwrap().visible_to(&user, now_ms()).iter().any(|e| e.user == req.to && e.presence.song_id == req.song_id);
     if !playing_it {
         return Err(ApiError(StatusCode::CONFLICT, "that person is not playing that song now"));
@@ -725,7 +729,7 @@ struct ReactionOut {
 /// Reactions you received in the last 7 days, newest first (for a client that was offline).
 async fn list_reactions(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Vec<ReactionOut>>> {
     let user = authed(&state, &headers)?;
-    let since = now_ms().saturating_sub(7 * 24 * 3600 * 1000);
+    let since = now_ms().saturating_sub(activity_core::social::REACTION_KEEP_MS);
     let rows = db::reactions_for(&state.db.lock().unwrap(), &user, since, 50).map_err(internal)?;
     Ok(Json(rows.into_iter().map(|r| ReactionOut { from: r.from, song_id: r.song_id, kind: r.kind, created_at_ms: r.created_at_ms }).collect()))
 }
@@ -943,7 +947,14 @@ async fn block_user(State(state): State<AppState>, headers: HeaderMap, axum::ext
     if target.eq_ignore_ascii_case(&user) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "you cannot block yourself"));
     }
+    // Anyone may be blocked, also before they first sign in, but only something that can be a user name.
+    if target.chars().count() > MAX_NAME || target.chars().any(|c| c.is_control()) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "bad user name"));
+    }
     let conn = state.db.lock().unwrap();
+    if db::block_list_full(&conn, &user, &target).map_err(internal)? {
+        return Err(ApiError(StatusCode::CONFLICT, "your block list is full"));
+    }
     db::block(&conn, &user, &target).map_err(internal)?;
     // Blocking also ends following in both directions.
     let _ = db::unfollow(&conn, &user, &target);
