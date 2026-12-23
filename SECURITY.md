@@ -9,15 +9,26 @@ Activity is maintained by one person, so replies are targets, not guarantees: we
 
 ## What it does to protect you
 
-- Passwords are never stored or logged. A login is replayed once to your own music server and then forgotten; the
-  service issues its own short-lived signed session token (HMAC-SHA256, 12 hours).
+- Passwords are never stored or logged. A login is replayed to your own music server and then forgotten; the service
+  issues its own short-lived signed session token (HMAC-SHA256, 12 hours).
 - The session key is created at first start in the data folder (mode 0600) and is never part of the source.
-- Wrong logins are rate-limited per address and per user; chat is rate-limited; every text has a length limit and
-  control characters are refused; request bodies are limited to 16 KB.
+- Wrong logins are limited per name and address, per address and per name; chat and reactions are rate-limited; every
+  text has a length limit and no control characters.
+- Request bodies are limited to 16 KB, except pictures (4 MB and 16.7 megapixels), listening for mixes (4 MB), a queue
+  handed to another device (192 KB) and a party's shared state (64 KB).
 - Sharing what you play can be switched off at any time, and blocking someone hides you from each other.
-- Run it behind HTTPS (a reverse proxy). Plain http to another machine is warned about in the log.
+- Every release file is signed with a minisign key whose public half is published in the README and built into the
+  program. Check it with minisign before the first install; `deploy/update.sh` refuses anything whose signature does not
+  match the exact version and file.
+- Run it behind HTTPS (a reverse proxy). A plain http address of the music server on another machine is warned about in
+  the log.
+
+## Good to know
+
+- What the service keeps, whispers included, is stored unencrypted: whoever runs it can read it.
+- A password changed on the music server does not end sessions already made (at most 12 hours). Deleting `session.key`
+  and restarting ends all of them.
 
 ## Out of scope
 
 Problems in your music server itself, or attacks that need full control of the machine the service runs on.
-- Every release file is signed with a minisign key whose public half is published in the README and built into the program; `deploy/update.sh` refuses anything whose signature does not match the exact version and file.

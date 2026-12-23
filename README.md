@@ -33,11 +33,12 @@ SoundEra  ──HTTPS──►  your reverse proxy  ──►  SoundEra Activity
 |---|---|
 | **Presence** | Everyone sees what the others on the server play right now: song, artist, how long ago, on which device. Updates arrive live. You can switch sharing off at any time, and you disappear at once. |
 | **Follows** | Follow people; show only the people you follow. |
-| **Reactions** | React to what someone is playing right now with like, fire, sad or laugh. They only reach the person, and only while they play that very song. |
-| **Chat** | One chat room for the whole server. 500 characters a message, a few messages per ten seconds, history kept 2 days. You can reply to a message (the reply carries a short look at the one it answers) and delete your own messages. |
+| **Parties** | Up to five people hear what one of them, the DJ, plays. Members are invited, the DJ can pass the lead on or remove someone. |
+| **Reactions** | React to what someone is playing right now with one emoji. It only reaches that person, and only while they play that very song. |
+| **Chat** | One chat room for the whole server, and whispers between two people. 500 characters a message, five messages per ten seconds, history kept 2 days. You can reply, put emoji on a message, suggest a song to someone and delete your own messages. |
 | **Pictures** | Each person can set a profile picture (Navidrome cannot store one). Send any PNG or JPEG up to 4 MB; the service keeps a 256 px square PNG made from the middle of it. Everyone using the service sees it. |
 | **Profiles** | Each person can share a small summary (plays, liked songs and playlists counts, top five artists and genres) so others can open their profile. Nothing else about the library is sent. Switching sharing off removes it. |
-| **Blocking** | Block someone: you stop seeing their presence, reactions and chat, they stop seeing yours, follows end, and listening along ends. They are not told. |
+| **Blocking** | Block someone and neither of you sees the other any more: presence, profile, picture, reactions, chat and whispers, follows, party invitations and listening along all end. They are not told. |
 | **Listen together** | Join someone who is playing: you get their song and position to start in step, they are told you joined, and you are let go when they stop. |
 | **Your devices** | Move the music between your own computer and phone: "play this there" or "play it here". Only your own account sees them (service 0.4.0 and SoundEra to match). |
 | **Mixes** | Off until a person switches it on. Their SoundEra sends what they listen to, and gets back songs the others like, for a daily playlist it makes itself (service 0.7.0). |
@@ -51,6 +52,9 @@ There is no separate sign-up. When SoundEra starts, it sends the service your us
 Navidrome's `ping` call. If Navidrome says yes, the service issues its own short-lived session token (12 hours) and
 forgets the login. Because Navidrome is the one deciding, only people with a Navidrome account can use your service,
 and their accounts are exactly the ones you already manage there.
+
+Navidrome does not mind capital letters in a user name, and neither does the service: `Alice` and `alice` are one person,
+kept under the spelling seen first. (With a server that does tell them apart, they stay two people.)
 
 ## Install
 
@@ -153,13 +157,14 @@ Everything is set with environment variables.
 |---|---|---|
 | `NAVIDROME_URL` | *(required)* | Where your Navidrome (or OpenSubsonic server) listens, as this machine sees it, e.g. `http://127.0.0.1:4533` or `https://music.example.com`. Plain `http://` to another machine is warned about. |
 | `BIND` | `127.0.0.1:4540` | Address and port to listen on. Leave it on the local address when a proxy is in front; the Docker image uses `0.0.0.0:4540` inside the container. |
-| `CLIENT_IP_HEADER` | (none) | The header your proxy fills in with the real address of the client, for example `CF-Connecting-IP` (Cloudflare) or `X-Forwarded-For`. Without it, every request seems to come from the proxy, so the limits on wrong logins and on pairings are shared by everybody. It is only believed on connections from this machine or the private network, so set it only when the proxy is the one that sets it (Cloudflare and Caddy overwrite it; with nginx use `real_ip`). |
-| `DATA_DIR` | `data` | Where the database (`activity.db`: follows, blocks, chat) and the session key (`session.key`) live. Created with owner-only permissions. |
+| `CLIENT_IP_HEADER` | (none) | The header your proxy fills in with the real address of the client. The Caddy and nginx examples in `deploy/` set `X-Real-IP`; behind Cloudflare use `CF-Connecting-IP`. Without it every request seems to come from the proxy, so the limits on wrong logins and on pairings are shared by everybody. It is only believed on connections from this machine or the private network, and must name a header the proxy itself sets or overwrites, or a client could name any address. |
+| `DATA_DIR` | `data` | Where the database (`activity.db`) and the session key (`session.key`) live. Created with owner-only permissions. |
 | `RUST_LOG` | `info` | Log level, for example `debug` or `soundera_activity=debug`. Logs never contain passwords, tokens or full addresses. |
 | `UPDATE_CHECK` | on | Set to `off` to stop the daily look for a newer version (the only time the service contacts GitHub). |
 
 Command line: `soundera-activity --version`, `--help`, `--health` (asks the running service whether it is well; exit
-code 0 or 1; used by the Docker health check), `--check-update` and `--verify FILE SIGNATURE` (see [Updates](#updates)).
+code 0 or 1; used by the Docker health check), `--check-update` and `--verify FILE SIGNATURE` (see [Updates](#updates)),
+`--remove-user NAME` and `--rename-user OLD NEW` (see [Removing or renaming a person](#removing-or-renaming-a-person)).
 
 ## Connect SoundEra
 
@@ -173,18 +178,18 @@ Leave the field empty to go back to SoundEra's normal behaviour, which uses only
 
 ## Using it
 
-- **See who is listening.** Add the **Online activity** widget (Edit Mode > New widget, or open the Profile page).
-  Each row is someone playing right now. Click it to play that song.
-- **Follow people.** The person icon on a row follows (or stops following). Press **FOLLOWING** in the widget header to
-  show only the people you follow.
-- **React.** The thumbs-up icon on a row opens four reactions: like, fire, sad, laugh. The person gets a notice the
-  next time their SoundEra looks (within about 15 seconds).
-- **Chat.** Add the **Chat** widget (Edit Mode > New widget). Type and press Enter. Right-click a message to block its
-  writer, or to delete your own.
-- **Block.** Right-click a person's row or chat message > **Block**. Settings > Online lists the people you blocked
-  with an **UNBLOCK** button.
-- **Stop sharing.** Switch **Online activity** off (Settings > Online, or the globe icon on the Profile page). Nothing
-  is sent and nothing is shown, and you vanish from everyone's list at once.
+In SoundEra these live in the **Party** widget (the party button in the title bar) and on the Profile page.
+
+- **See who is listening.** The **Listening** tab has a row for each person playing right now. Click it to play that song.
+- **Follow people.** The person icon on a row follows (or stops following). **FOLLOWING** shows only those you follow.
+- **React.** The face icon on a row offers emoji. The person gets a notice the next time their SoundEra looks (within
+  about 15 seconds).
+- **Listen in a party.** Follow someone, then invite them; what the DJ plays, everyone in the party hears.
+- **Chat.** The **Chat** tab. Type and press Enter; `/` lists the commands, `/whisper` writes to one person only.
+- **Block.** Right-click a person or a chat message > **Block**. Settings > Online lists the people you blocked.
+- **Stop sharing.** Switch **Online activity** off (Settings > Online, or the globe on the Profile page): you vanish
+  from the list at once, and SoundEra tells the service, which deletes your profile summary and takes nothing you play
+  until you switch it on again. (Older versions of SoundEra only stop sending and leave the summary there.)
 
 ## Privacy and security
 
@@ -194,7 +199,7 @@ What the service **sees and keeps**:
 |---|---|
 | Sees, never keeps | Your Navidrome token and salt, once, at sign-in. |
 | Keeps in memory only | What each person plays now (forgotten after 90 seconds without an update, and on restart), who listens along with whom, parties and their invitations; your own devices (their names and what they play) and, for at most 30 seconds, a queue one of them hands to another. |
-| Keeps on disk | User names (from Navidrome), who follows or blocked whom, chat messages and replies (2 days), reactions (as received), each person's profile summary (numbers and the top five artist and genre names) and the picture they chose (a small PNG). For people who share for mixes, also: the ids of the songs and artists they listened to, how often and which they starred, their lists of the last days and the id of the playlist made of them. Whoever runs the service can read these; switching sharing off deletes them. |
+| Keeps on disk | User names (from Navidrome), who follows or blocked whom, chat messages, whispers, replies and the emoji on them (2 days), song reactions (7 days), each person's profile summary (numbers and the top five artist and genre names) and the picture they chose (a small PNG). For people who share for mixes, also: the ids of the songs and artists they listened to, how often and which they starred, their lists of the last days and the id of the playlist made of them; switching sharing for mixes off deletes these. **Nothing of this is encrypted: whoever runs the service can read it, whispers included.** |
 | Never has | Passwords, your music library, file names, IP addresses in the database. |
 
 How it protects you:
@@ -204,9 +209,13 @@ How it protects you:
   and is not part of this source code.
 - **Mixes** are opt-in. The others get song ids only, never who listened to them or how often, and nothing between people who blocked each other.
 - **Profile summaries** are limited (five entries, short names, no control characters) and removed when sharing is switched off.
-- **Rate limits** on wrong logins (per address and per user) and on chat; length limits and control-character checks on
+- **Rate limits.** In one minute: 5 wrong logins for one name from one address, 20 from one address, 50 for one name;
+  5 chat messages in 10 seconds; 20 song reactions a minute. Texts have length limits and no control characters; a block
+  list holds 500 names; request bodies are capped at 16 KB (pictures, 4 MB and 16.7 megapixels; handed-over queues, party
+  state and listening for mixes have their own, larger caps). The WebSocket takes nothing from clients and closes when the
+  session runs out.
   every text; request bodies are capped at 16 KB (pictures, handed-over queues and listening for mixes have their own, larger caps); the WebSocket accepts nothing from clients.
-- **Opt-out and blocking** are immediate and two-way, and a blocked person is not told.
+- **Opt-out and blocking** take effect at once; blocking works both ways and the blocked person is not told.
 - It runs as an unprivileged user, ideally behind HTTPS and a firewall that exposes only ports 80 and 443.
 - Reporting a weakness: see [SECURITY.md](SECURITY.md) (please use GitHub's private reporting, not a public issue).
 
@@ -248,16 +257,41 @@ it does for you:
 - **By hand:** download the tarball and its `.minisig`, run `soundera-activity --verify FILE FILE.minisig`, then replace
   the program and `systemctl restart soundera-activity`. If you have minisign: `minisign -Vm FILE -P <key above>`.
 
+**After updating from 0.7.0 or older**, if a proxy is in front: add `CLIENT_IP_HEADER=X-Real-IP` to your unit file or
+Compose file and have the proxy set that header (see `deploy/Caddyfile`; the nginx example already does). `update.sh`
+replaces only the program. A program that uses the WebSocket with `?session=` must send the `Authorization` header now.
+
 Updating is safe at any time: the database upgrades itself, a restart only clears who is playing right now (everyone's
 SoundEra sends it again within 15 seconds and signs in again by itself), and the protocol is versioned under
 `/activity/v1`, so a SoundEra and a service that are one version apart keep working while people update at different
 times.
 
+## Removing or renaming a person
+
+The service cannot know that an account was deleted or renamed on the music server, and a new account with an old name
+would get the old one's follows, blocks, picture and whispers. So tell it (names are exact here):
+
+```bash
+# systemd (the program reads the data folder, so it needs root)
+sudo DATA_DIR=/var/lib/soundera-activity soundera-activity --remove-user alice
+sudo DATA_DIR=/var/lib/soundera-activity soundera-activity --rename-user alice alice2
+sudo systemctl restart soundera-activity
+
+# Docker
+docker compose exec activity soundera-activity --remove-user alice
+docker compose restart activity
+```
+
+That person's sessions stop working at once. Changing a password on the music server does not: a session lasts up to
+12 hours. To sign everyone out, delete `session.key` in the data folder and restart.
+
 ## Backups
 
-- **Back up** the data folder (`/var/lib/soundera-activity`, or the Docker volume). Losing it only loses follows,
-  blocks and chat history; keep `session.key` if you want people to stay signed in across a restore (otherwise they
-  just sign in again automatically).
+- **What to back up:** the data folder (`/var/lib/soundera-activity`, or the Docker volume). `activity.db` holds follows,
+  blocks, chat history, profiles, pictures, reactions and what was kept for mixes. Keep `session.key` too if people
+  should stay signed in across a restore (otherwise their apps sign in again by themselves).
+- **How:** stop the service and copy the folder, or take a consistent copy while it runs with
+  `sqlite3 activity.db ".backup activity-copy.db"`. Copying a database that is being written to may give a broken copy.
 - **Move to another machine** by copying the data folder.
 
 ## Troubleshooting
@@ -265,10 +299,10 @@ times.
 | Symptom | Likely cause |
 |---|---|
 | SoundEra says *The activity service could not be used: the activity service could not be reached* | Wrong address, the proxy is down, or port 443 is closed. Try `curl https://your-address/activity/v1/health`. |
-| ...*did not accept the login* | Navidrome refused it: wrong `NAVIDROME_URL` in the service (check it from the same machine with `curl`), or the user does not exist. Five wrong tries lock that user and address for a minute. |
+| ...*did not accept the login* | Navidrome refused it: wrong `NAVIDROME_URL` in the service (check it from the same machine with `curl`), or the user does not exist. Five wrong tries for one name from one address lock that pair for a minute (20 wrong ones lock the address). |
 | ...*the music server could not be reached* (HTTP 502 in the log) | The service cannot reach Navidrome at `NAVIDROME_URL`. Inside Docker, `127.0.0.1` is the container itself: use the container name or the host address. |
 | SoundEra says *Use https for the activity service unless it is on your own network* | You typed an `http://` address that is not on your own network. Set up HTTPS (above). |
-| Nobody shows up in Online activity | Only people who are playing a song from the server show, and only if they switched sharing on and their SoundEra has the service address set. |
+| Nobody shows up under Listening | Only people who are playing a song from the server show, and only if they switched sharing on and their SoundEra has the service address set. |
 | Chat or follows disappeared after a restart | The data folder was not kept (Docker without a volume). Presence is memory-only by design; follows, blocks and chat are on disk. |
 | WebSocket drops behind nginx | Use the `Upgrade` headers in `deploy/nginx.conf`. |
 
@@ -280,18 +314,19 @@ are `{"error": "..."}` with a fitting status code.
 | Call | What |
 |---|---|
 | `GET /health` | No login. `{"status":"ok","version":"..."}`. |
-| `POST /login` `{user, token, salt}` or `{user, password}` | Navidrome confirms it; returns `{session, expires_at}`. 401 if refused, 429 after too many wrong tries, 502 if Navidrome is unreachable. |
+| `POST /login` `{user, token, salt}` or `{user, password}` | Navidrome confirms it; returns `{user, session, expires_at}` (`user` is the spelling the service keeps the person under). 401 if refused, 429 after too many wrong tries, 502 if Navidrome is unreachable. |
 | `GET /me`, `PUT /me/settings` `{share_presence}` | Your state. Switching sharing off removes your presence at once. |
 | `PUT /presence`, `DELETE /presence?device_id=`, `GET /presence` | Send what you play (every 15 s; an entry expires after 90 s), end it, read everyone else's. A paused device does not replace another device of the same user that plays. |
-| `GET /follows`, `PUT/DELETE /follows/{user}`, `GET /feed` | Who you follow and who follows you; follow or stop; what the people you follow play now. |
-| `POST /reactions` `{to, song_id, kind}`, `GET /reactions` | `kind` is `like`, `fire`, `sad` or `laugh`. The person must be playing `song_id` now (409 otherwise). The inbox lists the last 7 days. |
-| `GET /chat?after=ID&limit=N`, `POST /chat` `{body, reply_to?}`, `DELETE /chat/{id}` | The room. `reply_to` is the id of the message answered (400 if it is gone); a reply carries `reply: {id, from, body}` with the first 120 characters (`from` and `body` are `null` once the original was deleted). Only the writer can delete (404 otherwise). |
-| `PUT /avatar` (the image as the body), `DELETE /avatar`, `GET /avatar/{user}` | Set, remove and read profile pictures. Only PNG and JPEG are accepted (400 otherwise, 413 over 4 MB); the image is decoded with limits, cropped to the middle square and stored as a 256 px PNG. A person's picture is hidden (404) from someone who blocked them or whom they blocked. |
+| `GET /follows`, `PUT/DELETE /follows/{user}`, `GET /feed` | Who you follow and who follows you; follow or stop; what the people you follow play now. 403 when you follow someone you blocked. |
+| `POST /reactions` `{to, song_id, kind}`, `GET /reactions` | `kind` is `like`, `fire`, `sad`, `laugh` or `emoji:` and one emoji. The person must be playing `song_id` now (409 otherwise); 429 over 20 a minute. The inbox holds 7 days. |
+| `GET /chat?after=ID&limit=N`, `POST /chat` `{body, reply_to?, to?, song_id?}`, `DELETE /chat/{id}` | The room. `reply_to` is the id of the message answered (400 if it is gone or is a whisper); a reply carries `reply: {id, from, body}` with the first 120 characters (`from` and `body` are `null` once the original was deleted). With `to` it is a whisper that only the two of you see (404 if that person has never used the service, 403 if one of you blocked the other); a whisper may carry a `song_id` to suggest a song (apps may prefix it to mean something else). Only the writer can delete (404 otherwise). |
+| `PUT /chat/{id}/reactions` `{emoji}` | Put one emoji on a message you can see, or take yours off (the same call again). A message holds 20 different emoji (409). Listed messages carry `reactions: [{emoji, count, mine}]`. |
+| `PUT /avatar` (the image as the body), `DELETE /avatar`, `GET /avatar/{user}` | Set, remove and read profile pictures. Only PNG and JPEG are accepted (400 otherwise or over 16.7 megapixels, 413 over 4 MB); the picture is cropped to the middle square and stored as a 256 px PNG. It is hidden (404) from someone who blocked its owner or whom they blocked. |
 | `PUT /profile` `{plays, liked, playlists, top_artists[], top_genres[]}`, `GET /profile/{user}` | Share your own summary (at most five `{name, plays}` entries each; 403 while sharing is off) and read someone else's: `{user, summary, updated_at_ms, followers, following, follower_names, following_names, you_follow, playing_now}` (the names since 0.5.0, without anyone either of you blocked). 404 when they share nothing, or when either of you blocked the other. |
-| `PUT/DELETE /blocks/{user}`, `GET /blocks` | Block, unblock, list. |
+| `PUT/DELETE /blocks/{user}`, `GET /blocks` | Block, unblock, list (at most 500; 409 when full). |
 | `PUT /listen/{host}`, `DELETE /listen`, `GET /listen` | Listen along with someone playing now (returns their presence); leave; who you follow along and who follows along with you. |
-| `GET /party`, `PUT /party/invite/{user}`, `PUT /party/accept/{id}`, `DELETE /party/invites/{id}`, `DELETE /party`, `PUT /party/leader/{user}`, `DELETE /party/members/{user}` | Parties of up to five with one leader, the DJ: your party and invitations; invite someone you follow (any member may); accept or decline; leave (the longest member becomes DJ); only the DJ passes the lead or removes a member. Invitations run out after two minutes; blocking someone in your party sends them away. |
-| `GET /party/sync?after=&wait=`, `PUT /party/sync`, `GET /time` | Since 0.6.0. The DJ writes the party's shared state (any JSON object up to 12 KB; the service sets `revision` and `dj`); members ask with the revision they have and the answer comes as soon as the party changes (or after `wait` seconds, at most 25): `{revision, party, sync}`. A DJ who wrote the state and then nothing for 20 s is replaced by the next member. Apps say which party protocol they speak in `X-SoundEra-Party` (2); an app that says nothing cannot join a party that has a shared state (426) and gets a whisper from the DJ saying to update. `GET /time` (no login) gives `{now_ms}` for the apps to measure their clocks against. |
+| `GET /party`, `PUT /party/invite/{user}`, `PUT /party/accept/{id}`, `DELETE /party/invites/{id}`, `DELETE /party`, `PUT /party/leader/{user}`, `DELETE /party/members/{user}` | Parties of up to five with one leader, the DJ: your party and invitations; invite someone you follow (any member may); accept or decline; leave (the longest member becomes DJ); only the DJ passes the lead or removes a member. Invitations run out after two minutes; blocking someone in your party separates you; a member whose apps are silent for 5 minutes is removed, and a party of one with nobody invited ends. |
+| `GET /party/sync?after=&wait=`, `PUT /party/sync`, `GET /time` | Since 0.6.0. The DJ writes the party's shared state (any JSON object up to 64 KB; the service sets `revision` and `dj`); members ask with the revision they have and the answer comes as soon as the party changes (or after `wait` seconds, at most 25): `{revision, party, sync}`. A DJ who wrote the state and then nothing for 20 s is replaced by the next member. Apps say which party protocol they speak in `X-SoundEra-Party` (2); an app that says nothing cannot join a party that has a shared state (426) and gets a whisper from the DJ saying to update. `GET /time` (no login) gives `{now_ms}` for the apps to measure their clocks against. |
 | `PUT /pair/{id}` (sealed bytes as the body), `GET /pair/{id}` | **Signing a device in from another one.** No login (the device that wants the login has none yet). `id` is 22 characters of base64url that the device that wants the login made up (128 random bits). The other device seals its login with a key it got from the first one's code and puts it here (204; 400 for a bad id or a size over 2 KB; 409 if one is already waiting; 429 after 20 a minute from one address; 503 with 256 waiting); the first device asks until it is there (404 until then) and gets it once. Sealed bytes only: the service cannot read them, keeps them five minutes, in memory. |
 | `GET /devices`, `PUT/DELETE /devices/{id}` `{name, kind: "computer"\|"phone", now?}` | **Your own devices** (of the signed-in user only). A device tells about itself and is listed while it was heard of in the last 40 s; at most 10. |
 | `GET /devices/{id}/inbox?wait=25`, `POST /devices/{id}/inbox` | Wait for what is left for a device (`{command}` or null; 404 until the device told about itself), or leave a command: `{kind: "play", from, songs[], index, position_ms, playing}` (at most 200 songs) or `{kind: "pull", from}`. The answer waits (at most 6 s) until the device has the command: 404 if it is not online, receives nothing or a newer command takes its place. It is handed over once; a newer waiting request for a device ends the older one. |
@@ -300,7 +335,7 @@ are `{"error": "..."}` with a fitting status code.
 | `PUT /mixes/listening` `{date, songs: [{song, artist, plays, starred}]}` | What you listened to, at most 20,000 songs and 4 MB. 403 while sharing is off. `date` is your own `YYYY-MM-DD` (here and below: at most a day from the service's, else 400). |
 | `GET /mixes?date=` | `{share, listened, today: {songs, candidates, recent, playlist, written}}`. `listened` is the date of your last listening; `candidates` are up to 20 songs the other sharers like and you have not heard, made once a day; `recent` are the songs of your last 14 lists. `songs`, `playlist` and `written` can be `null`. |
 | `PUT /mixes/today` `{date, songs}`, `PUT /mixes/playlist` `{mix: "today", playlist, replaces?}`, `PUT /mixes/written` `{mix, date}` | So your devices agree: the first list saved for a date wins (at most 60 songs), the first playlist id stays unless `replaces` names it, and the date the playlist was last filled never goes back. |
-| `GET /ws?session=TOKEN` | WebSocket with live events (below). |
+| `GET /ws` | WebSocket with live events (below). Send `Authorization: Bearer <session>` with the upgrade request; the service closes the socket when the session runs out. |
 
 Example, with a made-up user:
 

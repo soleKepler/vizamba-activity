@@ -8,7 +8,7 @@ use std::collections::HashMap;
 pub const MAX_MEMBERS: usize = 5;
 /// An invitation that is not answered is forgotten after this long.
 pub const INVITE_TTL_MS: u64 = 2 * 60_000;
-/// The party protocol with a shared state (PARTY.md, SoundEra 0.17 and up). Apps that say nothing speak protocol 1.
+/// The party protocol with a shared state (PLAN.md, "Parties"; SoundEra 0.17 and up). Apps that say nothing speak protocol 1.
 pub const SYNC_PROTOCOL: u32 = 2;
 /// A DJ who has written the party's state and then not for this long has gone: the next member takes over.
 pub const DJ_GONE_MS: u64 = 20_000;

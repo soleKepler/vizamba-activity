@@ -1,82 +1,51 @@
-# SoundEra Activity: plan
+# SoundEra Activity: design notes
 
-A small Rust service that runs **next to** a Navidrome (OpenSubsonic) server and carries the social features
-Navidrome cannot: richer presence, follows, reactions, chat and "listen together". People keep their Navidrome and
-their library. SoundEra gets one setting (the service address) and falls back to plain `getNowPlaying` without it.
+How the service works and why. What it offers and its API are in the [README](README.md).
 
-Status: weeks 1 to 4 built: login, presence, follows, reactions, chat, blocking and listen together on the service; SoundEra has screens for all but listen together; packaging (Docker, systemd, proxy examples, CI and release workflows) is in `deploy/` and `.github/` (login, presence, follows and feed on the service; SoundEra setting for the address, sending and reading presence with fallback). Nothing published. Fictional data only in tests and docs.
+## Scope
 
-## 1. Features, in priority order
+A small service next to a Navidrome (OpenSubsonic) server that carries what a music server does not: live presence,
+follows, reactions, chat and whispers, blocking, parties, moving music between one's own devices, and the shared part of
+daily mixes. It does not stream or store music, scan libraries or serve a web page. Everything is optional for a client.
 
-| # | Feature | What it does |
-|---|---|---|
-| M1 | Login + presence | Verify the user against Navidrome; clients send now-playing (song, position, state, device); others read it live. Per-user sharing switch. |
-| M2 | Follows | Follow / unfollow users; "friends listening now" feed; follow requests optional (off by default: everyone on the server is visible to everyone, as today). |
-| M3 | Reactions | React to a song someone is playing (a small fixed set, e.g. like / fire / sad / laugh); shown to that user live. |
-| M4 | Chat | Per-server room and direct messages; text only, length-limited, history kept N days; mute and block. |
-| M5 | Listen together | A host's playback state (song, position, play/pause) is broadcast; followers can join and stay in sync. |
+`crates/activity-core` holds the rules (no network); `crates/activity-server` the HTTP and WebSocket service and the
+SQLite database. Tests run against a fake Navidrome with made-up users.
 
-Out of scope for now: media streaming, library scanning, files, a web UI, federation between servers.
+## Identity and sessions
 
-## 2. Auth (no passwords stored)
+- The music server decides who someone is: a login is replayed to its `ping`, and nothing of it is kept.
+- A person is their user name. Navidrome finds names regardless of capitals, so everything is stored under the spelling
+  seen first. A second spelling is only merged into it when the server confirms the same credentials for both; a server
+  that refuses keeps them two people. Merging deletes nothing that differs: the older row stays in use.
+- Apps find themselves in answers by the name typed into them, so in party, chat and profile answers a person's own name
+  is written as they typed it.
+- A session is a signed token (12 h). It is good only while its user exists and is older than the token, so removing or
+  renaming someone ends their sessions.
 
-- The service is configured with one Navidrome base URL (`NAVIDROME_URL`).
-- Login: the client sends the user name plus the OpenSubsonic credentials it already has (`t` token + `s` salt, or
-  the password over HTTPS). The service replays them to Navidrome's `ping` (and `getUser` for the user's id / admin flag).
-  A good answer means "this user is who they say". The credentials are **not stored or logged**.
-- The service then issues a short-lived signed session token (HMAC, 12 h, user + issued-at), used as a Bearer token
-  for HTTP and for the WebSocket. Signing key: random at first start, kept in the data folder (mode 0600).
-- Rate-limit logins per IP and per user; constant-time token compare; HTTPS expected (reverse proxy), plain http only
-  for localhost / LAN with a warning in the log.
+## Parties
 
-## 3. Protocol
+- Up to five members and one leader, the DJ. Any member may invite someone they follow; an invitation lasts two minutes.
+  When the DJ leaves, the longest member takes over. A party of one that waits for nobody is over.
+- A member whose apps have sent nothing for five minutes has gone. Parties live in memory: a restart ends them.
+- **Protocol 2** (header `X-SoundEra-Party: 2`) adds a shared state. Only the DJ writes it (`PUT /party/sync`, a JSON
+  object up to 64 KB, opaque to the service except `revision` and `dj`, which it sets). Members long-poll
+  `GET /party/sync?after=REVISION`; the revision goes up with every change of the party or its state. `GET /time` lets
+  apps place the DJ's timestamps on a shared clock.
+- A DJ who has written the state and then nothing for 20 s is replaced by the next member, preferring one that speaks
+  protocol 2. A DJ on an older app cannot keep a state, so it is dropped and members follow the DJ's presence.
+- An app that does not speak protocol 2 cannot join a party with a state; the DJ "whispers" it to update.
+- Suggestions and songs to add travel as whispers with a `song_id`; what it means is between the apps.
 
-JSON over HTTPS plus one WebSocket for live updates. Versioned under `/activity/v1`.
+## Blocking
 
-- `POST /activity/v1/login` body `{user, token, salt}` or `{user, password}` -> `{session, expires_at}`
-- `GET  /activity/v1/me`, `PUT /activity/v1/me/settings` (`share_presence`, later `share_with`)
-- `PUT  /activity/v1/presence` `{song_id, title, artist, album, position_ms, duration_ms, state, device}`
-- `GET  /activity/v1/presence` -> everyone sharing: `[{user, song..., state, updated_at}]` (own entry excluded)
-- `GET  /activity/v1/ws?session=...` -> events: `presence`, `follow`, `reaction`, `chat`, `room` (M5)
-- Later: `/follows`, `/reactions`, `/chat/rooms`, `/rooms` (listen together).
-- Presence expires after 90 s without an update (client heart-beats every 15 s, as `getNowPlaying` is polled now).
-- Everything is optional for a client: no service, no features, SoundEra keeps working.
+Works both ways and silently: neither sees the other's presence, profile, picture, messages, quotes, emoji or reactions;
+follows end; they are not offered each other's parties. Where an answer would tell the blocked person, the call succeeds
+and does nothing.
 
-## 4. Data model (SQLite, `rusqlite` + migrations)
+## Choices
 
-`users(id, name, created_at, share_presence)`, `presence(user_id, song_json, position_ms, state, device,
-updated_at)` (in memory with periodic snapshot is fine), `follows(follower, followee, created_at)`,
-`reactions(id, from_user, to_user, song_id, kind, created_at)`, `messages(id, room, from_user, to_user NULL, body,
-created_at)`, `rooms(...)` for M5. User ids come from Navidrome user names (the stable key). No passwords, tokens or
-emails are stored.
-
-## 5. Security and privacy
-
-- Presence is opt-out per user and off the moment the switch is off (the row is deleted).
-- Input limits everywhere (body size, text length, rate per user); all text is only ever shown, never run.
-- Chat: block / mute lists, retention limit, delete own messages. No media or links previews (no server-side fetching).
-- Logs never contain credentials or full tokens; web addresses are cut before `?`.
-- One process, one SQLite file, runs as an unprivileged user; ships with a systemd unit and a Docker example later.
-- A `SECURITY.md` like SoundEra's before anything is published.
-
-## 6. Stack
-
-Rust, `axum` + `tokio`, `rusqlite`, `serde`, `hmac`/`sha2`, `tracing`. Workspace: `crates/activity-core` (types,
-protocol, tests), `crates/activity-server` (binary). Integration tests run against a **fake Navidrome** (a few
-lines of axum answering `ping` / `getUser`), with fictional users only.
-
-## 7. Milestones (focused work)
-
-| Week | Result |
-|---|---|
-| 1 | Scaffold, config, fake Navidrome, login + session tokens, presence over HTTP and WebSocket, tests. |
-| 2 | SoundEra side: setting "activity service address", uses presence from the service, falls back to `getNowPlaying`. Follows (M2). |
-| 3 | Reactions (M3), chat (M4), moderation basics. |
-| 4 | Listen together (M5), hardening, packaging (systemd, Docker), docs, security policy. |
-
-## 8. Open questions for the user
-
-1. Project name and repo: `SoundEra-Activity` (private first, like SoundEra) fine?
-2. Everyone on the server can see everyone's presence today; keep that default, or opt-in per user?
-3. Chat: server-wide room only at first, or direct messages from the start?
-4. Licence for this service (all rights reserved like SoundEra, or open source so others can self-host?).
+- Everyone on the server sees everyone who shares; sharing is on until switched off.
+- Presence, parties, listening along and devices are in memory; what must survive a restart is in SQLite.
+- Database changes add; they do not delete or overwrite a person's rows on their own.
+- No media or link previews, no fetching of anything a user names, one outgoing request besides the music server (the
+  daily look for a newer version, which can be switched off).
