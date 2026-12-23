@@ -238,6 +238,7 @@ pub fn router(state: AppState) -> Router {
         .route("/activity/v1/health", get(health))
         .route("/activity/v1/ws", get(ws))
         .layer(DefaultBodyLimit::max(16 * 1024))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), own_name_as_typed))
         .with_state(state)
 }
 
@@ -254,10 +255,36 @@ fn internal<E: std::fmt::Display>(e: E) -> ApiError {
     ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
 }
 
-/// Who a session token belongs to, and the second at which it stops being valid.
-fn session_of(state: &AppState, token: &str) -> ApiResult<(String, u64)> {
-    let now = now_ms() / 1000;
-    state.key.verify_with_expiry(token, now).ok_or(ApiError(StatusCode::UNAUTHORIZED, "sign in again"))
+/// What a valid session token says.
+struct Session {
+    /// The user, as everything is stored.
+    user: String,
+    /// The name as it was typed into the app that signed in (usually the same).
+    typed: String,
+    /// The second at which the token stops being valid.
+    expires: u64,
+}
+
+/// A token is good while its signature and time are, and its user is still there.
+fn session_of(state: &AppState, token: &str) -> ApiResult<Session> {
+    let again = || ApiError(StatusCode::UNAUTHORIZED, "sign in again");
+    let (names, expires) = state.key.verify_with_expiry(token, now_ms() / 1000).ok_or_else(again)?;
+    // The token carries both names (a user name has no line break); one made by an older version only the typed one.
+    let (user, typed, old) = match names.split_once('\n') {
+        Some((user, typed)) => (user, typed, false),
+        None => (names.as_str(), names.as_str(), true),
+    };
+    let conn = state.db.lock().unwrap();
+    // Gone, or gone and the name taken again since the token was made: a new user row is younger than the token.
+    let since = db::user_since(&conn, user).map_err(internal)?.ok_or_else(again)?;
+    if since > expires.saturating_sub(state.config.session_ttl_secs) {
+        return Err(again());
+    }
+    // An old token does not say whom a name with two spellings means: signing in again settles it.
+    if old && db::spellings(&conn, user).map_err(internal)?.len() > 1 {
+        return Err(again());
+    }
+    Ok(Session { user: user.to_string(), typed: typed.to_string(), expires })
 }
 
 fn bearer(headers: &HeaderMap) -> ApiResult<String> {
@@ -266,7 +293,7 @@ fn bearer(headers: &HeaderMap) -> ApiResult<String> {
 }
 
 fn authed(state: &AppState, headers: &HeaderMap) -> ApiResult<String> {
-    let (user, _) = session_of(state, &bearer(headers)?)?;
+    let user = session_of(state, &bearer(headers)?)?.user;
     // Any request says this person is still there, for their party.
     if state.parties.lock().unwrap().heard_from(&user, now_ms()) {
         party_changed(state);
@@ -284,6 +311,8 @@ struct LoginRequest {
 
 #[derive(Serialize)]
 struct LoginResponse {
+    /// The name the service knows this person by (the server finds a name however its letters are cased).
+    user: String,
     session: String,
     expires_at: u64,
 }
@@ -318,10 +347,97 @@ async fn login(State(state): State<AppState>, ConnectInfo(peer): ConnectInfo<Soc
         Verdict::Refused => return Err(ApiError(StatusCode::UNAUTHORIZED, "the server did not accept that login")),
         Verdict::Unavailable => return Err(ApiError(StatusCode::BAD_GATEWAY, "the music server could not be reached")),
     }
+    let stored = stored_user(&state, &user, &credentials).await?;
     let now = now_ms() / 1000;
-    db::touch_user(&state.db.lock().unwrap(), &user, now).map_err(internal)?;
-    let session = state.key.issue(&user, now, state.config.session_ttl_secs);
-    Ok(Json(LoginResponse { session, expires_at: now + state.config.session_ttl_secs }))
+    {
+        let conn = state.db.lock().unwrap();
+        if db::user_since(&conn, &stored).map_err(internal)?.is_none() {
+            db::touch_user(&conn, &stored, now).map_err(internal)?;
+            db::adopt_blocks(&conn, &stored).map_err(internal)?;
+        }
+    }
+    let session = state.key.issue(&format!("{stored}\n{user}"), now, state.config.session_ttl_secs);
+    Ok(Json(LoginResponse { user: stored, session, expires_at: now + state.config.session_ttl_secs }))
+}
+
+/// Which user a login the server has just confirmed for `typed` is: the spelling first seen, when the server confirms
+/// the same credentials for it too (Navidrome does; a server that tells the spellings apart does not, and then they stay
+/// two people). Other spellings an older version stored are merged into it on the same proof.
+async fn stored_user(state: &AppState, typed: &str, credentials: &Credentials<'_>) -> ApiResult<String> {
+    let spellings = db::spellings(&state.db.lock().unwrap(), typed).map_err(internal)?;
+    let Some(first) = spellings.first().cloned() else { return Ok(typed.to_string()) };
+    let url = &state.config.navidrome_url;
+    if first != typed {
+        match navidrome::verify(&state.http, url, &first, credentials).await {
+            Verdict::Good => {}
+            Verdict::Refused => return Ok(typed.to_string()),
+            // Not knowing is no reason to make a second user.
+            Verdict::Unavailable => return Err(ApiError(StatusCode::BAD_GATEWAY, "the music server could not be reached")),
+        }
+    }
+    for other in &spellings[1..] {
+        if other == typed || matches!(navidrome::verify(&state.http, url, other, credentials).await, Verdict::Good) {
+            db::merge_users(&state.db.lock().unwrap(), other, &first).map_err(internal)?;
+            tracing::info!("merged two spellings of one user name");
+        }
+    }
+    Ok(first)
+}
+
+/// Both apps find themselves in a party and the chat by comparing with the name typed into them. Where the stored
+/// spelling differs, their own name is given back to them as they typed it.
+async fn own_name_as_typed(State(state): State<AppState>, request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let path = request.uri().path();
+    let names_people = ["/activity/v1/party", "/activity/v1/chat", "/activity/v1/profile"].iter().any(|p| path.starts_with(p));
+    let session = if names_people { bearer(request.headers()).and_then(|token| session_of(&state, &token)).ok() } else { None };
+    let response = next.run(request).await;
+    let Some(Session { user, typed, .. }) = session.filter(|s| s.user != s.typed) else { return response };
+    let is_json = response.headers().get(header::CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"application/json"));
+    if !is_json {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let value = match axum::body::to_bytes(body, 4 * 1024 * 1024).await.ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) {
+        Some(mut value) => {
+            respell(&mut value, &user, &typed);
+            value
+        }
+        None => return ApiError(StatusCode::INTERNAL_SERVER_ERROR, "something went wrong").into_response(),
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, value.to_string().into())
+}
+
+/// Writes `typed` for `user` wherever an answer names a person, and nowhere else (never in what someone wrote).
+fn respell(value: &mut serde_json::Value, user: &str, typed: &str) {
+    use serde_json::Value;
+    let name = |v: &mut Value| {
+        if v.as_str() == Some(user) {
+            *v = Value::from(typed);
+        }
+    };
+    match value {
+        Value::Object(map) => {
+            for (key, inner) in map.iter_mut() {
+                match key.as_str() {
+                    "user" | "from" | "to" | "leader" | "dj" => name(inner),
+                    "members" | "old" | "by" | "follower_names" | "following_names" => inner.as_array_mut().into_iter().flatten().for_each(name),
+                    // What each person may do in a party, by name.
+                    "people" => {
+                        if let Some(people) = inner.as_object_mut() {
+                            if let Some(own) = people.remove(user) {
+                                people.insert(typed.to_string(), own);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                respell(inner, user, typed);
+            }
+        }
+        Value::Array(list) => list.iter_mut().for_each(|v| respell(v, user, typed)),
+        _ => {}
+    }
 }
 
 #[derive(Serialize)]
@@ -661,10 +777,11 @@ async fn list_follows(State(state): State<AppState>, headers: HeaderMap) -> ApiR
 
 async fn follow_user(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(target): axum::extract::Path<String>) -> ApiResult<StatusCode> {
     let user = authed(&state, &headers)?;
+    let conn = state.db.lock().unwrap();
+    let target = db::canonical(&conn, &target).map_err(internal)?;
     if target == user {
         return Err(ApiError(StatusCode::BAD_REQUEST, "you cannot follow yourself"));
     }
-    let conn = state.db.lock().unwrap();
     if !db::user_exists(&conn, &target).map_err(internal)? {
         return Err(ApiError(StatusCode::NOT_FOUND, "that person has not used the activity service yet"));
     }
@@ -681,7 +798,9 @@ async fn follow_user(State(state): State<AppState>, headers: HeaderMap, axum::ex
 
 async fn unfollow_user(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(target): axum::extract::Path<String>) -> ApiResult<StatusCode> {
     let user = authed(&state, &headers)?;
-    db::unfollow(&state.db.lock().unwrap(), &user, &target).map_err(internal)?;
+    let conn = state.db.lock().unwrap();
+    let target = db::canonical(&conn, &target).map_err(internal)?;
+    db::unfollow(&conn, &user, &target).map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -852,11 +971,12 @@ struct ProfileOut {
 }
 
 /// Someone else's profile. Hidden (404) when they share nothing, or when either of you blocked the other.
-async fn get_profile(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(target): axum::extract::Path<String>) -> ApiResult<Json<ProfileOut>> {
+async fn get_profile(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(mut target): axum::extract::Path<String>) -> ApiResult<Json<ProfileOut>> {
     let user = authed(&state, &headers)?;
     let not_found = ApiError(StatusCode::NOT_FOUND, "no profile to show");
     let (summary, updated_at_ms, followers, following, follower_names, following_names, you_follow) = {
         let conn = state.db.lock().unwrap();
+        target = db::canonical(&conn, &target).map_err(internal)?;
         if target != user
             && (db::is_blocked(&conn, &user, &target).map_err(internal)? || db::is_blocked(&conn, &target, &user).map_err(internal)? || !db::share_presence(&conn, &target).map_err(internal)?)
         {
@@ -943,6 +1063,7 @@ async fn delete_avatar(State(state): State<AppState>, headers: HeaderMap) -> Api
 async fn get_avatar(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(target): axum::extract::Path<String>) -> ApiResult<Response> {
     let user = authed(&state, &headers)?;
     let conn = state.db.lock().unwrap();
+    let target = db::canonical(&conn, &target).map_err(internal)?;
     if target != user && (db::is_blocked(&conn, &user, &target).map_err(internal)? || db::is_blocked(&conn, &target, &user).map_err(internal)?) {
         return Err(ApiError(StatusCode::NOT_FOUND, "no picture"));
     }
@@ -990,6 +1111,7 @@ async fn block_user(State(state): State<AppState>, headers: HeaderMap, axum::ext
         return Err(ApiError(StatusCode::BAD_REQUEST, "bad user name"));
     }
     let conn = state.db.lock().unwrap();
+    let target = db::canonical(&conn, &target).map_err(internal)?;
     if db::block_list_full(&conn, &user, &target).map_err(internal)? {
         return Err(ApiError(StatusCode::CONFLICT, "your block list is full"));
     }
@@ -1019,14 +1141,16 @@ async fn block_user(State(state): State<AppState>, headers: HeaderMap, axum::ext
 
 async fn unblock_user(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(target): axum::extract::Path<String>) -> ApiResult<StatusCode> {
     let user = authed(&state, &headers)?;
-    db::unblock(&state.db.lock().unwrap(), &user, &target).map_err(internal)?;
+    let conn = state.db.lock().unwrap();
+    db::unblock(&conn, &user, &target).map_err(internal)?;
+    db::unblock(&conn, &user, &db::canonical(&conn, &target).map_err(internal)?).map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 // The session comes in the `Authorization` header, like everywhere else: in the address it would end up in proxies' logs.
 async fn ws(State(state): State<AppState>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> ApiResult<Response> {
-    let (user, expires) = session_of(&state, &bearer(&headers)?)?;
-    Ok(upgrade.max_message_size(4096).on_upgrade(move |socket| ws_loop(state, user, expires, socket)))
+    let session = session_of(&state, &bearer(&headers)?)?;
+    Ok(upgrade.max_message_size(4096).on_upgrade(move |socket| ws_loop(state, session.user, session.expires, socket)))
 }
 
 async fn ws_loop(state: AppState, user: String, expires: u64, mut socket: WebSocket) {
@@ -1044,6 +1168,8 @@ async fn ws_loop(state: AppState, user: String, expires: u64, mut socket: WebSoc
                 Ok(event) => {
                     let event = {
                         let conn = state.db.lock().unwrap();
+                        // A user who has been removed hears nothing more.
+                        if !matches!(db::user_since(&conn, &user), Ok(Some(_))) { break }
                         event.is_for(&user, &conn).then(|| event.seen_by(&user, &conn))
                     };
                     let Some(event) = event else { continue };

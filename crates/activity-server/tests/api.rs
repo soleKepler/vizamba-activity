@@ -10,7 +10,8 @@ use std::{collections::HashMap, net::SocketAddr};
 /// A stand-in for Navidrome's `ping`: accepts alice/bob with token "good-token" or password "secret".
 async fn fake_navidrome() -> String {
     async fn ping(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
-        let known = matches!(q.get("u").map(String::as_str), Some("alice") | Some("bob") | Some("cara"));
+        // As Navidrome does, a name is found however it is written.
+        let known = matches!(q.get("u").map(|u| u.to_ascii_lowercase()).as_deref(), Some("alice") | Some("bob") | Some("cara"));
         let good = known && (q.get("t").map(String::as_str) == Some("good-token") && q.contains_key("s") || q.get("p").map(String::as_str) == Some("secret"));
         Json(if good { json!({"subsonic-response": {"status": "ok", "version": "1.16.1"}}) } else { json!({"subsonic-response": {"status": "failed", "error": {"code": 40, "message": "Wrong username or password"}}}) })
     }
@@ -1401,4 +1402,198 @@ async fn a_lone_inviter_is_not_left_in_a_party_of_one() {
     assert_eq!(s.get_json(&a, "/party").await["party"]["members"], json!(["alice"]));
     assert_eq!(s.call(reqwest::Method::DELETE, &format!("/party/invites/{id}"), &b, None).await.status(), 204);
     assert_eq!(s.get_json(&a, "/party").await["party"], Value::Null);
+}
+
+// ---- One person, however the name is written ----
+
+impl Service {
+    /// The whole answer of a login, with the name written as `user`.
+    async fn login_as(&self, user: &str) -> Value {
+        let r = self.http.post(format!("{}/login", self.base)).json(&json!({"user": user, "password": "secret"})).send().await.unwrap();
+        assert_eq!(r.status(), 200, "{user}");
+        r.json().await.unwrap()
+    }
+}
+
+/// A service on a database (and with a session key) the test made.
+async fn start_seeded(navidrome_url: String, conn: rusqlite::Connection, key: SessionKey) -> Service {
+    let config = Config { navidrome_url, bind: String::new(), data_dir: "unused".into(), session_ttl_secs: 3600, client_ip_header: None };
+    let state = AppState::new(config, key, conn);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/activity/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router(state).into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
+    Service { base, http: reqwest::Client::new() }
+}
+
+async fn status_of_me(s: &Service, session: &str) -> u16 {
+    s.call(reqwest::Method::GET, "/me", session, None).await.status().as_u16()
+}
+
+#[tokio::test]
+async fn another_spelling_of_a_name_does_not_get_past_a_block() {
+    let s = start().await;
+    let (a, _b) = (s.login("alice").await, s.login("bob").await);
+    s.put_presence(&a, Service::song("One")).await;
+    assert_eq!(s.put_to(&a, "/blocks/bob").await, 204);
+    let answer = s.login_as("BOB").await;
+    assert_eq!(answer["user"], "bob", "the stored spelling");
+    let other = answer["session"].as_str().unwrap();
+    assert!(s.presence(other).await.is_empty(), "the block holds");
+    assert_eq!(s.get_json(other, "/me").await["user"], "bob");
+    s.post_json(other, "/chat", json!({"body": "found you", "to": "alice"})).await;
+    assert!(s.messages(&a).await.is_empty());
+}
+
+#[tokio::test]
+async fn blocks_and_follows_reach_a_person_however_the_name_is_typed() {
+    let s = start().await;
+    let a = s.login("alice").await;
+    // Blocked before they ever signed in, with a capital letter the server does not care about.
+    assert_eq!(s.put_to(&a, "/blocks/Cara").await, 204);
+    let c = s.login("cara").await;
+    s.put_presence(&a, Service::song("One")).await;
+    assert!(s.presence(&c).await.is_empty());
+    assert_eq!(s.get_json(&a, "/blocks").await, json!(["cara"]));
+    s.call(reqwest::Method::DELETE, "/blocks/CARA", &a, None).await;
+    assert_eq!(s.get_json(&a, "/blocks").await, json!([]));
+    assert_eq!(s.put_to(&a, "/follows/CARA").await, 204);
+    assert_eq!(s.get_json(&a, "/follows").await["following"], json!(["cara"]));
+    assert_eq!(s.call(reqwest::Method::DELETE, "/follows/Cara", &a, None).await.status(), 204);
+    assert_eq!(s.get_json(&a, "/follows").await["following"], json!([]));
+    assert_eq!(s.put_to(&a, "/blocks/Cara").await, 204);
+    assert_eq!(s.get_json(&a, "/blocks").await, json!(["cara"]));
+}
+
+#[tokio::test]
+async fn an_app_is_shown_its_own_name_as_it_was_typed() {
+    // Both apps find themselves in a party or the chat by comparing with the name typed into them.
+    let s = start().await;
+    let (a, _b) = (s.login("alice").await, s.login("bob").await);
+    let b = s.login_as("Bob").await["session"].as_str().unwrap().to_string();
+    assert_eq!(s.put_to(&a, "/follows/bob").await, 204);
+    assert_eq!(s.put_to(&a, "/party/invite/bob").await, 204);
+    let id = s.get_json(&b, "/party").await["invites"][0]["party_id"].as_u64().unwrap();
+    assert_eq!(s.put_to(&b, &format!("/party/accept/{id}")).await, 200);
+    assert_eq!(s.get_json(&b, "/party").await["party"]["members"], json!(["alice", "Bob"]));
+    assert_eq!(s.get_json(&a, "/party").await["party"]["members"], json!(["alice", "bob"]));
+    assert_eq!(s.put_to(&a, "/party/leader/bob").await, 200);
+    assert_eq!(s.get_json(&b, "/party").await["party"]["leader"], "Bob");
+    let state = json!({"permissions": {"everyone": "suggest", "people": {"alice": "add"}}, "dj_local": true});
+    let written = s.call(reqwest::Method::PUT, "/party/sync", &b, Some(state)).await.json::<Value>().await.unwrap();
+    assert_eq!((written["sync"]["dj"].as_str(), written["party"]["leader"].as_str()), (Some("Bob"), Some("Bob")));
+    let followed = s.get_json(&a, "/party/sync?after=0&wait=0").await;
+    assert_eq!((followed["sync"]["dj"].as_str(), followed["sync"]["permissions"]["people"]["alice"].as_str()), (Some("bob"), Some("add")));
+
+    let mine = s.post_json(&b, "/chat", json!({"body": "Bob here, bob"})).await.json::<Value>().await.unwrap();
+    assert_eq!((mine["from"].as_str(), mine["body"].as_str()), (Some("Bob"), Some("Bob here, bob")), "only names change, never what was written");
+    s.post_json(&a, "/chat", json!({"body": "hi", "to": "bob", "reply_to": Value::Null})).await;
+    let listed = s.messages(&b).await;
+    assert_eq!((listed[0]["from"].as_str(), listed[1]["to"].as_str()), (Some("Bob"), Some("Bob")));
+    assert_eq!(s.messages(&a).await[0]["from"], "bob");
+
+    let profile = json!({"plays": 1, "liked": 0, "playlists": 0});
+    assert_eq!(s.call(reqwest::Method::PUT, "/profile", &b, Some(profile)).await.status(), 204);
+    assert_eq!(s.get_json(&b, "/profile/Bob").await["user"], "Bob");
+    assert_eq!(s.get_json(&a, "/profile/bob").await["user"], "bob");
+}
+
+#[tokio::test]
+async fn two_spellings_an_older_version_stored_become_one_at_the_next_login() {
+    let conn = db::open_in_memory().unwrap();
+    let key = SessionKey::generate();
+    let now = activity_server::now_ms() / 1000;
+    for (name, since) in [("bob", 100), ("BOB", 200), ("alice", 50)] {
+        db::touch_user(&conn, name, since).unwrap();
+    }
+    db::block(&conn, "alice", "bob").unwrap();
+    db::follow(&conn, "BOB", "alice", 300).unwrap();
+    // Tokens made by the older version, one for each spelling.
+    let (old_lower, old_upper) = (key.issue("bob", now, 3600), key.issue("BOB", now, 3600));
+    let s = start_seeded(fake_navidrome().await, conn, key).await;
+    // Which of the two the person behind an old token is, is not known any more: they sign in again.
+    assert_eq!((status_of_me(&s, &old_upper).await, status_of_me(&s, &old_lower).await), (401, 401));
+    let answer = s.login_as("BOB").await;
+    assert_eq!(answer["user"], "bob");
+    let b = answer["session"].as_str().unwrap();
+    assert_eq!(status_of_me(&s, b).await, 200);
+    let a = s.login("alice").await;
+    assert_eq!(s.get_json(&a, "/blocks").await, json!(["bob"]));
+    assert_eq!(status_of_me(&s, &old_lower).await, 200, "with one spelling left there is no doubt again");
+    assert_eq!(status_of_me(&s, &old_upper).await, 401);
+}
+
+#[test]
+fn merging_two_spellings_keeps_the_older_rows_and_loses_nothing() {
+    let conn = db::open_in_memory().unwrap();
+    db::touch_user(&conn, "bob", 100).unwrap();
+    db::touch_user(&conn, "BOB", 200).unwrap();
+    db::touch_user(&conn, "alice", 100).unwrap();
+    db::touch_user(&conn, "cara", 100).unwrap();
+    // The same thing under both spellings, things under only one, and things between the two.
+    db::follow(&conn, "alice", "bob", 1).unwrap();
+    db::follow(&conn, "alice", "BOB", 2).unwrap();
+    db::follow(&conn, "BOB", "cara", 3).unwrap();
+    db::follow(&conn, "BOB", "bob", 4).unwrap();
+    db::block(&conn, "cara", "BOB").unwrap();
+    db::block(&conn, "BOB", "alice").unwrap();
+    db::add_message(&conn, "BOB", "from the second one", None, None, None, 10, u64::MAX).unwrap();
+    db::add_message(&conn, "cara", "to the second one", None, Some("BOB"), None, 11, u64::MAX).unwrap();
+    db::put_avatar(&conn, "bob", b"older", 1).unwrap();
+    db::put_avatar(&conn, "BOB", b"newer", 2).unwrap();
+    db::put_profile(&conn, "BOB", "{}", 3).unwrap();
+
+    db::merge_users(&conn, "BOB", "bob").unwrap();
+
+    assert_eq!(db::spellings(&conn, "Bob").unwrap(), ["bob"]);
+    // Read from the table: the lists leave out blocked pairs.
+    let follows: Vec<(String, String)> = conn.prepare("SELECT follower, followee FROM follows ORDER BY 1, 2").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+    assert_eq!(follows, [("alice".to_string(), "bob".to_string()), ("bob".into(), "cara".into())], "one of each, and nobody follows themselves");
+    assert!(db::is_blocked(&conn, "cara", "bob").unwrap() && db::is_blocked(&conn, "bob", "alice").unwrap());
+    assert_eq!(db::get_avatar(&conn, "bob").unwrap().unwrap().0, b"older");
+    assert_eq!(db::get_profile(&conn, "bob").unwrap().unwrap().0, "{}");
+    let seen = db::messages_for(&conn, "bob", 0, 50).unwrap();
+    assert_eq!(seen.iter().map(|m| m.from.as_str()).collect::<Vec<_>>(), ["bob"], "cara's whisper is hidden by her block");
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM messages WHERE from_user = 'BOB' OR to_user = 'BOB'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    // The newer picture is not thrown away, only out of use.
+    assert_eq!(db::get_avatar(&conn, "BOB").unwrap().unwrap().0, b"newer");
+}
+
+#[tokio::test]
+async fn a_server_that_tells_spellings_apart_keeps_them_two_people() {
+    async fn ping(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+        let good = matches!((q.get("u").map(String::as_str), q.get("p").map(String::as_str)), (Some("bob"), Some("secret")) | (Some("Bob"), Some("other")) | (Some("alice"), Some("secret")));
+        Json(json!({"subsonic-response": {"status": if good { "ok" } else { "failed" }}}))
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, Router::new().route("/rest/ping", get(ping))).await.unwrap() });
+    let s = start_with(url).await;
+    let login = |user: &'static str, password: &'static str| {
+        let (http, base) = (s.http.clone(), s.base.clone());
+        async move { http.post(format!("{base}/login")).json(&json!({"user": user, "password": password})).send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let lower = login("bob", "secret").await;
+    let upper = login("Bob", "other").await;
+    assert_eq!((lower["user"].as_str(), upper["user"].as_str()), (Some("bob"), Some("Bob")));
+    let again = login("bob", "secret").await;
+    assert_eq!(again["user"], "bob");
+    for session in [&lower, &upper, &again] {
+        assert_eq!(status_of_me(&s, session["session"].as_str().unwrap()).await, 200);
+    }
+}
+
+#[tokio::test]
+async fn a_session_ends_with_its_user() {
+    let conn = db::open_in_memory().unwrap();
+    let key = SessionKey::generate();
+    let now = activity_server::now_ms() / 1000;
+    // "gone" was removed; "back" was removed and someone of that name has signed in since the token was made.
+    db::touch_user(&conn, "back", now).unwrap();
+    db::touch_user(&conn, "here", now - 1000).unwrap();
+    let token = |user: &str| key.issue(user, now - 500, 3600);
+    let (gone, back, here) = (token("gone"), token("back"), token("here"));
+    let s = start_seeded(fake_navidrome().await, conn, key).await;
+    assert_eq!(status_of_me(&s, &gone).await, 401);
+    assert_eq!(status_of_me(&s, &back).await, 401);
+    assert_eq!(status_of_me(&s, &here).await, 200);
 }

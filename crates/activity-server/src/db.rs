@@ -108,6 +108,69 @@ pub fn touch_user(conn: &Connection, name: &str, now_secs: u64) -> rusqlite::Res
     Ok(())
 }
 
+// ---- one person, however the name is written ----
+//
+// Navidrome finds a user name however its letters are cased (`COLLATE NOCASE`), so the service does too. `name` in
+// `users` is the spelling first seen, and everything is stored under it. Two rows that differ only in case are either
+// left over from an older version (merged at the next login) or, on a server that tells them apart, two people.
+
+/// The stored spellings of `name`, the oldest first.
+pub fn spellings(conn: &Connection, name: &str) -> rusqlite::Result<Vec<String>> {
+    conn.prepare("SELECT name FROM users WHERE name = ?1 COLLATE NOCASE ORDER BY created_at, rowid")?.query_map(params![name], |r| r.get(0))?.collect()
+}
+
+/// The user a typed `name` means: exactly that one, else the oldest of its spellings, else nobody yet (the name as it is).
+pub fn canonical(conn: &Connection, name: &str) -> rusqlite::Result<String> {
+    let mut all = spellings(conn, name)?;
+    Ok(match all.iter().position(|s| s == name) {
+        Some(i) => all.swap_remove(i),
+        None => all.into_iter().next().unwrap_or_else(|| name.to_string()),
+    })
+}
+
+/// When the user called exactly `name` was first seen, in seconds; `None` when there is no such user.
+pub fn user_since(conn: &Connection, name: &str) -> rusqlite::Result<Option<u64>> {
+    conn.query_row("SELECT created_at FROM users WHERE name = ?1", params![name], |r| r.get::<_, i64>(0).map(|v| v as u64)).optional()
+}
+
+/// Blocks placed on `name` before that person first signed in may spell it otherwise: give them the real spelling.
+pub fn adopt_blocks(conn: &Connection, name: &str) -> rusqlite::Result<()> {
+    conn.execute("UPDATE OR IGNORE blocks SET blocked = ?1 WHERE blocked = ?1 COLLATE NOCASE AND blocked NOT IN (SELECT name FROM users)", params![name])?;
+    Ok(())
+}
+
+/// Everything that names a user in a row of its own list: two identical rows mean the same, so one may go.
+const RELATIONS: [(&str, &str); 7] = [("follows", "follower"), ("follows", "followee"), ("blocks", "blocker"), ("blocks", "blocked"), ("reactions", "from_user"), ("reactions", "to_user"), ("message_reactions", "user")];
+/// What a user has one of (or one a day): when both names have it, the kept name's stays in use.
+const OWNED: [&str; 5] = ["avatars", "profiles", "listening", "day_lists", "mix_playlists"];
+
+/// Moves everything stored under `from` to `into`, which keeps its own wherever both have something: relationships that
+/// are the same under both names become one; a second picture, profile or listening history stays where it was, unused.
+/// Nothing is overwritten. When there is no user `into` yet, `from` is renamed.
+pub fn merge_users(conn: &Connection, from: &str, into: &str) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    if user_since(&tx, into)?.is_some() {
+        tx.execute("DELETE FROM users WHERE name = ?1", params![from])?;
+    } else {
+        tx.execute("UPDATE users SET name = ?2 WHERE name = ?1", params![from, into])?;
+    }
+    for (table, column) in RELATIONS {
+        tx.execute(&format!("UPDATE OR IGNORE {table} SET {column} = ?2 WHERE {column} = ?1"), params![from, into])?;
+        // What is left is already there under the kept name.
+        tx.execute(&format!("DELETE FROM {table} WHERE {column} = ?1"), params![from])?;
+    }
+    // Following, blocking or reacting to "yourself" can only have been between the two spellings.
+    tx.execute("DELETE FROM follows WHERE follower = ?1 AND followee = ?1", params![into])?;
+    tx.execute("DELETE FROM blocks WHERE blocker = ?1 AND blocked = ?1", params![into])?;
+    tx.execute("DELETE FROM reactions WHERE from_user = ?1 AND to_user = ?1", params![into])?;
+    tx.execute("UPDATE messages SET from_user = ?2 WHERE from_user = ?1", params![from, into])?;
+    tx.execute("UPDATE messages SET to_user = ?2 WHERE to_user = ?1", params![from, into])?;
+    for table in OWNED {
+        tx.execute(&format!("UPDATE OR IGNORE {table} SET user = ?2 WHERE user = ?1"), params![from, into])?;
+    }
+    tx.commit()
+}
+
 pub fn share_presence(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
     conn.query_row("SELECT share_presence FROM users WHERE name = ?1", params![name], |r| r.get::<_, i64>(0)).map(|v| v != 0).or_else(|e| match e {
         rusqlite::Error::QueryReturnedNoRows => Ok(true),
