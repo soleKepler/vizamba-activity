@@ -51,7 +51,8 @@ jobs:
           gh release download "$TAG" --pattern "$file" --pattern SHA256SUMS
           sha256sum -c SHA256SUMS
           for f in "$file" SHA256SUMS; do
-            minisign -S -s "$RUNNER_TEMP/key" -x "$f.minisig" -t "version:$TAG file:$f" -m "$f" < /dev/null
+            # The key has an empty password: minisign asks for it all the same.
+            echo | minisign -S -s "$RUNNER_TEMP/key" -x "$f.minisig" -t "version:$TAG file:$f" -m "$f"
             minisign -V -P "$PUBLIC_KEY" -x "$f.minisig" -m "$f"
           done
           gh release upload "$TAG" "$file.minisig" SHA256SUMS.minisig
