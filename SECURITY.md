@@ -1,10 +1,10 @@
 # Security policy
 
-SoundEra Activity sits next to a music server and sees each person's login token (never the password) and what they
+Vizamba Activity sits next to a music server and sees each person's login token (never the password) and what they
 play. Please report weaknesses privately, not in a public issue.
 
-Report at <https://github.com/ennuiLife/SoundEra-Activity/security/advisories/new> (the **Security** tab, then
-**Report a vulnerability**). A short description is enough; steps that reproduce it make it faster to fix. SoundEra
+Report at <https://github.com/soleKepler/vizamba-activity/security/advisories/new> (the **Security** tab, then
+**Report a vulnerability**). A short description is enough; steps that reproduce it make it faster to fix. Vizamba
 Activity is maintained by one person, so replies are targets, not guarantees: we aim to confirm within 7 days.
 
 ## What it does to protect you

@@ -1,4 +1,4 @@
-# SoundEra Activity: design notes
+# Vizamba Activity: design notes
 
 How the service works and why. What it offers and its API are in the [README](README.md).
 
@@ -27,7 +27,7 @@ SQLite database. Tests run against a fake Navidrome with made-up users.
 - Up to five members and one leader, the DJ. Any member may invite someone they follow; an invitation lasts two minutes.
   When the DJ leaves, the longest member takes over. A party of one that waits for nobody is over.
 - A member whose apps have sent nothing for five minutes has gone. Parties live in memory: a restart ends them.
-- **Protocol 2** (header `X-SoundEra-Party: 2`) adds a shared state. Only the DJ writes it (`PUT /party/sync`, a JSON
+- **Protocol 2** (header `X-Vizamba-Party: 2`) adds a shared state. Only the DJ writes it (`PUT /party/sync`, a JSON
   object up to 64 KB, opaque to the service except `revision` and `dj`, which it sets). Members long-poll
   `GET /party/sync?after=REVISION`; the revision goes up with every change of the party or its state. `GET /time` lets
   apps place the DJ's timestamps on a shared clock.

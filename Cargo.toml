@@ -7,7 +7,7 @@ version = "0.7.0"
 edition = "2021"
 publish = false
 license = "AGPL-3.0-or-later"
-repository = "https://github.com/ennuiLife/SoundEra-Activity"
+repository = "https://github.com/soleKepler/vizamba-activity"
 
 [profile.release]
 lto = "thin"

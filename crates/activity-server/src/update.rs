@@ -8,7 +8,7 @@ use minisign_verify::{PublicKey, Signature};
 /// The key every release file is signed with. A new key would come with a release signed by the old one.
 pub const PUBLIC_KEY: &str = "RWSxvwYiiiQcQQMP9+Pl6QpJi5DVfg8ibrI1Ms4Y2eOx6qD1/xQ8ta4/";
 
-pub const REPOSITORY: &str = "ennuiLife/SoundEra-Activity";
+pub const REPOSITORY: &str = "soleKepler/vizamba-activity";
 
 /// `1.2.3` or `v1.2.3` as numbers; anything else is not a version we compare.
 pub fn parse_version(text: &str) -> Option<(u64, u64, u64)> {

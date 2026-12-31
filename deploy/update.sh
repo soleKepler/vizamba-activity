@@ -1,5 +1,5 @@
 #!/bin/sh
-# Update SoundEra Activity to the newest release, after checking that it is signed by the maintainer.
+# Update Vizamba Activity to the newest release, after checking that it is signed by the maintainer.
 #
 #   sudo deploy/update.sh            check, download, verify, install and restart
 #   deploy/update.sh --check         only say whether a newer version exists
@@ -9,7 +9,7 @@
 # For Docker, update with: docker compose pull && docker compose up -d
 set -eu
 
-REPO="ennuiLife/SoundEra-Activity"
+REPO="soleKepler/vizamba-activity"
 BASE_URL="${BASE_URL:-https://github.com/$REPO/releases}"
 BIN="${BIN:-/usr/local/bin/soundera-activity}"
 SERVICE="${SERVICE:-soundera-activity}"
