@@ -1,7 +1,9 @@
 # Vizamba Activity
 
 > Until 31 December 2026 this was SoundEra Activity. The program, its Docker image and its system service are still
-> called `soundera-activity`, so an installed copy keeps working and updating as it is.
+> called `soundera-activity`, so an installed copy keeps working. Version 0.7.0 and older look for updates at the old
+> address and log `GitHub answered 301`: watch the [releases](https://github.com/soleKepler/vizamba-activity/releases)
+> until you have a newer one.
 
 **Live presence, follows, reactions, chat and "listen together" for people who share a Navidrome server.**
 
