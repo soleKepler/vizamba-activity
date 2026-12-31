@@ -8,7 +8,7 @@ use std::collections::HashMap;
 pub const MAX_MEMBERS: usize = 5;
 /// An invitation that is not answered is forgotten after this long.
 pub const INVITE_TTL_MS: u64 = 2 * 60_000;
-/// The party protocol with a shared state (PLAN.md, "Parties"; SoundEra 0.17 and up). Apps that say nothing speak protocol 1.
+/// The party protocol with a shared state (PLAN.md, "Parties"; SoundEra 0.17 and up, and Vizamba). Apps that say nothing speak protocol 1.
 pub const SYNC_PROTOCOL: u32 = 2;
 /// A DJ who has written the party's state and then not for this long has gone: the next member takes over.
 pub const DJ_GONE_MS: u64 = 20_000;
@@ -27,7 +27,7 @@ pub struct PartyView {
     /// Goes up with every change of the party (members, DJ, its state), so a waiting app knows when to look.
     #[serde(default)]
     pub revision: u64,
-    /// Members whose SoundEra is too old to follow the party's shared state.
+    /// Members whose app is too old to follow the party's shared state.
     #[serde(default)]
     pub old: Vec<String>,
 }
@@ -69,7 +69,7 @@ impl PartyError {
             PartyError::BusyInOtherParty => "leave your party first",
             PartyError::NotMember => "that person is not in the party",
             PartyError::Yourself => "that is you",
-            PartyError::NeedsUpdate => "this party needs a newer SoundEra",
+            PartyError::NeedsUpdate => "this party needs a newer app",
         }
     }
 }
@@ -124,7 +124,7 @@ impl Parties {
         v
     }
 
-    /// A DJ whose SoundEra does not write the shared state cannot keep it: it goes (and with it the 20 s takeover), so the
+    /// A DJ whose app does not write the shared state cannot keep it: it goes (and with it the 20 s takeover), so the
     /// members follow the DJ's presence instead of a state nobody updates.
     fn settle_leader(&mut self, id: u64) {
         let old_dj = self.by_id.get(&id).is_some_and(|p| p.sync.is_some() && self.protocol_of(&p.leader) < SYNC_PROTOCOL);
@@ -236,7 +236,7 @@ impl Parties {
         let gone: Vec<u64> = self.by_id.values().filter(|p| p.beat_ms > 0 && p.members.len() > 1 && now_ms.saturating_sub(p.beat_ms) >= DJ_GONE_MS).map(|p| p.id).collect();
         for id in gone {
             if let Some(p) = self.by_id.get(&id) {
-                // The next member after the DJ, preferring one whose SoundEra keeps the shared state.
+                // The next member after the DJ, preferring one whose app keeps the shared state.
                 let at = p.members.iter().position(|m| *m == p.leader).unwrap_or(0);
                 let order: Vec<String> = (1..p.members.len()).map(|k| p.members[(at + k) % p.members.len()].clone()).collect();
                 let next = order.iter().find(|m| self.protocol_of(m) >= SYNC_PROTOCOL).or(order.first()).cloned();

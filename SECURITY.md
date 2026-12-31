@@ -12,7 +12,7 @@ Activity is maintained by one person, so replies are targets, not guarantees: we
 - Passwords are never stored or logged. A login is replayed to your own music server and then forgotten; the service
   issues its own short-lived signed session token (HMAC-SHA256, 12 hours).
 - The session key is created at first start in the data folder (mode 0600) and is never part of the source.
-- Wrong logins are limited per name and address, per address and per name; chat and reactions are rate-limited; every
+- Wrong logins are limited per name and address, per address and per name; suggestions and reactions are rate-limited; every
   text has a length limit and no control characters.
 - Request bodies are limited to 16 KB, except pictures (4 MB and 16.7 megapixels), listening for mixes (4 MB), a queue
   handed to another device (192 KB) and a party's shared state (64 KB).
@@ -25,7 +25,7 @@ Activity is maintained by one person, so replies are targets, not guarantees: we
 
 ## Good to know
 
-- What the service keeps, whispers included, is stored unencrypted: whoever runs it can read it.
+- What the service keeps, suggestions included, is stored unencrypted: whoever runs it can read it.
 - A password changed on the music server does not end sessions already made (at most 12 hours). Deleting `session.key`
   and restarting ends all of them.
 

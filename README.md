@@ -5,12 +5,12 @@
 > address and log `GitHub answered 301`: watch the [releases](https://github.com/soleKepler/vizamba-activity/releases)
 > until you have a newer one.
 
-**Live presence, follows, reactions, chat and "listen together" for people who share a Navidrome server.**
+**Live presence, follows, reactions, song suggestions and parties for people who share a Navidrome server.**
 
 Vizamba Activity is a small, self-hosted service that runs *next to* your [Navidrome](https://www.navidrome.org/)
 (or any OpenSubsonic) server. Navidrome can only say "this person is playing this song". Activity adds what a music
-server does not carry: a live "now playing" for everyone, people you follow, reactions to what someone plays, a chat
-room, blocking, and joining someone's listening. Your library stays in Navidrome; nobody has to move anything.
+server does not carry: a live "now playing" for everyone, people you follow, reactions to what someone plays,
+suggesting songs, blocking, and joining someone's listening. Your library stays in Navidrome; nobody has to move anything.
 
 The [Vizamba](https://github.com/soleKepler/vizamba) desktop player talks to it. Anyone can write another
 client: the protocol is plain JSON over HTTPS plus one WebSocket (see the [API](#api)).
@@ -40,10 +40,10 @@ Vizamba  ──HTTPS──►  your reverse proxy  ──►  Vizamba Activity  
 | **Follows** | Follow people; show only the people you follow. |
 | **Parties** | Up to five people hear what one of them, the DJ, plays. Members are invited, the DJ can pass the lead on or remove someone. |
 | **Reactions** | React to what someone is playing right now with one emoji. It only reaches that person, and only while they play that very song. |
-| **Chat** | One chat room for the whole server, and whispers between two people. 500 characters a message, five messages per ten seconds, history kept 2 days. You can reply, put emoji on a message, suggest a song to someone and delete your own messages. |
+| **Suggestions** | Suggest a song, an album, an artist or a playlist to someone; only the two of you see it. Five in ten seconds, kept 2 days. There is no chat (there was one up to 0.7.0; what was written in it is deleted when a newer version starts). |
 | **Pictures** | Each person can set a profile picture (Navidrome cannot store one). Send any PNG or JPEG up to 4 MB; the service keeps a 256 px square PNG made from the middle of it. Everyone using the service sees it. |
 | **Profiles** | Each person can share a small summary (plays, liked songs and playlists counts, top five artists and genres) so others can open their profile. Nothing else about the library is sent. Switching sharing off removes it. |
-| **Blocking** | Block someone and neither of you sees the other any more: presence, profile, picture, reactions, chat and whispers, follows, party invitations and listening along all end. They are not told. |
+| **Blocking** | Block someone and neither of you sees the other any more: presence, profile, picture, reactions, suggestions, follows, party invitations and listening along all end. They are not told. |
 | **Listen together** | Join someone who is playing: you get their song and position to start in step, they are told you joined, and you are let go when they stop. |
 | **Your devices** | Move the music between your own computer and phone: "play this there" or "play it here". Only your own account sees them (service 0.4.0 and Vizamba to match). |
 | **Mixes** | Off until a person switches it on. Their Vizamba sends what they listen to, and gets back songs the others like, for a daily playlist it makes itself (service 0.7.0). |
@@ -189,13 +189,14 @@ Leave the field empty to go back to Vizamba's normal behaviour, which uses only 
 
 In Vizamba these live in the **Party** widget (the party button in the title bar) and on the Profile page.
 
-- **See who is listening.** The **Listening** tab has a row for each person playing right now. Click it to play that song.
-- **Follow people.** The person icon on a row follows (or stops following). **FOLLOWING** shows only those you follow.
-- **React.** The face icon on a row offers emoji. The person gets a notice the next time their Vizamba looks (within
+- **See who is listening.** **Listening** has a card for each person playing right now. Click it to play that song.
+- **Follow people.** The person icon on a card follows them; their profile takes it back. **FOLLOWING** shows only those you follow.
+- **React.** The face icon on a card offers emoji. The person gets a notice the next time their Vizamba looks (within
   about 15 seconds).
 - **Listen in a party.** Follow someone, then invite them; what the DJ plays, everyone in the party hears.
-- **Chat.** The **Chat** tab. Type and press Enter; `/` lists the commands, `/whisper` writes to one person only.
-- **Block.** Right-click a person or a chat message > **Block**. Settings > Online lists the people you blocked.
+- **Suggest a song.** Right-click a song, an album, an artist or a playlist > **Suggest to someone**. It shows under
+  **Suggested to you** there.
+- **Block.** Right-click a person > **Block**. Settings > Online lists the people you blocked.
 - **Stop sharing.** Switch **Online activity** off (Settings > Online, or the globe on the Profile page): you vanish
   from the list at once, and Vizamba tells the service, which deletes your profile summary and takes nothing you play
   until you switch it on again. (Older versions of Vizamba only stop sending and leave the summary there.)
@@ -208,7 +209,7 @@ What the service **sees and keeps**:
 |---|---|
 | Sees, never keeps | Your Navidrome token and salt, once, at sign-in. |
 | Keeps in memory only | What each person plays now (forgotten after 90 seconds without an update, and on restart), who listens along with whom, parties and their invitations; your own devices (their names and what they play) and, for at most 30 seconds, a queue one of them hands to another. |
-| Keeps on disk | User names (from Navidrome), who follows or blocked whom, chat messages, whispers, replies and the emoji on them (2 days), song reactions (7 days), each person's profile summary (numbers and the top five artist and genre names) and the picture they chose (a small PNG). For people who share for mixes, also: the ids of the songs and artists they listened to, how often and which they starred, their lists of the last days and the id of the playlist made of them; switching sharing for mixes off deletes these. **Nothing of this is encrypted: whoever runs the service can read it, whispers included.** |
+| Keeps on disk | User names (from Navidrome), who follows or blocked whom, songs people suggested to each other (2 days), song reactions (7 days), each person's profile summary (numbers and the top five artist and genre names) and the picture they chose (a small PNG). For people who share for mixes, also: the ids of the songs and artists they listened to, how often and which they starred, their lists of the last days and the id of the playlist made of them; switching sharing for mixes off deletes these. **Nothing of this is encrypted: whoever runs the service can read it, suggestions included.** |
 | Never has | Passwords, your music library, file names, IP addresses in the database. |
 
 How it protects you:
@@ -219,7 +220,7 @@ How it protects you:
 - **Mixes** are opt-in. The others get song ids only, never who listened to them or how often, and nothing between people who blocked each other.
 - **Profile summaries** are limited (five entries, short names, no control characters) and removed when sharing is switched off.
 - **Rate limits.** In one minute: 5 wrong logins for one name from one address, 20 from one address, 50 for one name;
-  5 chat messages in 10 seconds; 20 song reactions a minute. Texts have length limits and no control characters; a block
+  5 suggestions in 10 seconds; 20 song reactions a minute. Texts have length limits and no control characters; a block
   list holds 500 names; request bodies are capped at 16 KB (pictures, 4 MB and 16.7 megapixels; handed-over queues, party
   state and listening for mixes have their own, larger caps). The WebSocket takes nothing from clients and closes when the
   session runs out.
@@ -229,7 +230,7 @@ How it protects you:
 - Reporting a weakness: see [SECURITY.md](SECURITY.md) (please use GitHub's private reporting, not a public issue).
 
 Good to know: anyone with a Navidrome account on your server can use the service, and the other people on it can see
-what they play (unless they switch sharing off). Chat is one room for all of them. It is meant for people who already
+what they play (unless they switch sharing off). It is meant for people who already
 share a server and trust each other, such as family and friends.
 
 ## Updates
@@ -278,7 +279,7 @@ times.
 ## Removing or renaming a person
 
 The service cannot know that an account was deleted or renamed on the music server, and a new account with an old name
-would get the old one's follows, blocks, picture and whispers. So tell it (names are exact here):
+would get the old one's follows, blocks, picture and suggestions. So tell it (names are exact here):
 
 ```bash
 # systemd (the program reads the data folder, so it needs root)
@@ -297,7 +298,7 @@ That person's sessions stop working at once. Changing a password on the music se
 ## Backups
 
 - **What to back up:** the data folder (`/var/lib/soundera-activity`, or the Docker volume). `activity.db` holds follows,
-  blocks, chat history, profiles, pictures, reactions and what was kept for mixes. Keep `session.key` too if people
+  blocks, suggestions, profiles, pictures, reactions and what was kept for mixes. Keep `session.key` too if people
   should stay signed in across a restore (otherwise their apps sign in again by themselves).
 - **How:** stop the service and copy the folder, or take a consistent copy while it runs with
   `sqlite3 activity.db ".backup activity-copy.db"`. Copying a database that is being written to may give a broken copy.
@@ -312,7 +313,7 @@ That person's sessions stop working at once. Changing a password on the music se
 | ...*the music server could not be reached* (HTTP 502 in the log) | The service cannot reach Navidrome at `NAVIDROME_URL`. Inside Docker, `127.0.0.1` is the container itself: use the container name or the host address. |
 | Vizamba says *Use https for the activity service unless it is on your own network* | You typed an `http://` address that is not on your own network. Set up HTTPS (above). |
 | Nobody shows up under Listening | Only people who are playing a song from the server show, and only if they switched sharing on and their Vizamba has the service address set. |
-| Chat or follows disappeared after a restart | The data folder was not kept (Docker without a volume). Presence is memory-only by design; follows, blocks and chat are on disk. |
+| Follows or blocks disappeared after a restart | The data folder was not kept (Docker without a volume). Presence is memory-only by design; follows, blocks and suggestions are on disk. |
 | WebSocket drops behind nginx | Use the `Upgrade` headers in `deploy/nginx.conf`. |
 
 ## API
@@ -328,14 +329,13 @@ are `{"error": "..."}` with a fitting status code.
 | `PUT /presence`, `DELETE /presence?device_id=`, `GET /presence` | Send what you play (every 15 s; an entry expires after 90 s), end it, read everyone else's. A paused device does not replace another device of the same user that plays. |
 | `GET /follows`, `PUT/DELETE /follows/{user}`, `GET /feed` | Who you follow and who follows you; follow or stop; what the people you follow play now. 403 when you follow someone you blocked. |
 | `POST /reactions` `{to, song_id, kind}`, `GET /reactions` | `kind` is `like`, `fire`, `sad`, `laugh` or `emoji:` and one emoji. The person must be playing `song_id` now (409 otherwise); 429 over 20 a minute. The inbox holds 7 days. |
-| `GET /chat?after=ID&limit=N`, `POST /chat` `{body, reply_to?, to?, song_id?}`, `DELETE /chat/{id}` | The room. `reply_to` is the id of the message answered (400 if it is gone or is a whisper); a reply carries `reply: {id, from, body}` with the first 120 characters (`from` and `body` are `null` once the original was deleted). With `to` it is a whisper that only the two of you see (404 if that person has never used the service, 403 if one of you blocked the other); a whisper may carry a `song_id` to suggest a song (apps may prefix it to mean something else). Only the writer can delete (404 otherwise). |
-| `PUT /chat/{id}/reactions` `{emoji}` | Put one emoji on a message you can see, or take yours off (the same call again). A message holds 20 different emoji (409). Listed messages carry `reactions: [{emoji, count, mine}]`. |
+| `GET /chat?after=ID&limit=N`, `POST /chat` `{body, to, song_id}` | Suggestions (the address is from when there was a chat). `song_id` says what is suggested (apps may prefix it to mean something else), `body` says it in words. Only the two of you see it: `{id, from, to, body, created_at_ms, song_id}`. 400 without a song or a person, 404 if that person has never used the service, 403 if one of you blocked the other. |
 | `PUT /avatar` (the image as the body), `DELETE /avatar`, `GET /avatar/{user}` | Set, remove and read profile pictures. Only PNG and JPEG are accepted (400 otherwise or over 16.7 megapixels, 413 over 4 MB); the picture is cropped to the middle square and stored as a 256 px PNG. It is hidden (404) from someone who blocked its owner or whom they blocked. |
 | `PUT /profile` `{plays, liked, playlists, top_artists[], top_genres[]}`, `GET /profile/{user}` | Share your own summary (at most five `{name, plays}` entries each; 403 while sharing is off) and read someone else's: `{user, summary, updated_at_ms, followers, following, follower_names, following_names, you_follow, playing_now}` (the names since 0.5.0, without anyone either of you blocked). 404 when they share nothing, or when either of you blocked the other. |
 | `PUT/DELETE /blocks/{user}`, `GET /blocks` | Block, unblock, list (at most 500; 409 when full). |
 | `PUT /listen/{host}`, `DELETE /listen`, `GET /listen` | Listen along with someone playing now (returns their presence); leave; who you follow along and who follows along with you. |
 | `GET /party`, `PUT /party/invite/{user}`, `PUT /party/accept/{id}`, `DELETE /party/invites/{id}`, `DELETE /party`, `PUT /party/leader/{user}`, `DELETE /party/members/{user}` | Parties of up to five with one leader, the DJ: your party and invitations; invite someone you follow (any member may); accept or decline; leave (the longest member becomes DJ); only the DJ passes the lead or removes a member. Invitations run out after two minutes; blocking someone in your party separates you; a member whose apps are silent for 5 minutes is removed, and a party of one with nobody invited ends. |
-| `GET /party/sync?after=&wait=`, `PUT /party/sync`, `GET /time` | Since 0.6.0. The DJ writes the party's shared state (any JSON object up to 64 KB; the service sets `revision` and `dj`); members ask with the revision they have and the answer comes as soon as the party changes (or after `wait` seconds, at most 25): `{revision, party, sync}`. A DJ who wrote the state and then nothing for 20 s is replaced by the next member. Apps say which party protocol they speak in `X-Vizamba-Party` (2); an app that says nothing cannot join a party that has a shared state (426) and gets a whisper from the DJ saying to update. `GET /time` (no login) gives `{now_ms}` for the apps to measure their clocks against. |
+| `GET /party/sync?after=&wait=`, `PUT /party/sync`, `GET /time` | Since 0.6.0. The DJ writes the party's shared state (any JSON object up to 64 KB; the service sets `revision` and `dj`); members ask with the revision they have and the answer comes as soon as the party changes (or after `wait` seconds, at most 25): `{revision, party, sync}`. A DJ who wrote the state and then nothing for 20 s is replaced by the next member. Apps say which party protocol they speak in `X-SoundEra-Party` (2); an app that says nothing cannot join a party that has a shared state (426) and gets a line from the DJ (a suggestion without a `song_id`) saying to update. `GET /time` (no login) gives `{now_ms}` for the apps to measure their clocks against. |
 | `PUT /pair/{id}` (sealed bytes as the body), `GET /pair/{id}` | **Signing a device in from another one.** No login (the device that wants the login has none yet). `id` is 22 characters of base64url that the device that wants the login made up (128 random bits). The other device seals its login with a key it got from the first one's code and puts it here (204; 400 for a bad id or a size over 2 KB; 409 if one is already waiting; 429 after 20 a minute from one address; 503 with 256 waiting); the first device asks until it is there (404 until then) and gets it once. Sealed bytes only: the service cannot read them, keeps them five minutes, in memory. |
 | `GET /devices`, `PUT/DELETE /devices/{id}` `{name, kind: "computer"\|"phone", now?}` | **Your own devices** (of the signed-in user only). A device tells about itself and is listed while it was heard of in the last 40 s; at most 10. |
 | `GET /devices/{id}/inbox?wait=25`, `POST /devices/{id}/inbox` | Wait for what is left for a device (`{command}` or null; 404 until the device told about itself), or leave a command: `{kind: "play", from, songs[], index, position_ms, playing}` (at most 200 songs) or `{kind: "pull", from}`. The answer waits (at most 6 s) until the device has the command: 404 if it is not online, receives nothing or a newer command takes its place. It is handed over once; a newer waiting request for a device ends the older one. |
@@ -359,7 +359,7 @@ curl -s $A/presence -H "authorization: Bearer $SESSION"
 
 **WebSocket events** (JSON, one per message; you never get an echo of your own actions): `presence`
 `{entry}` · `presence_ended` `{user}` · `reaction` `{from,to,song_id,kind}` (only to the person it is for) · `chat`
-`{message}` (with its `reply`) · `chat_deleted` `{id}` · `listener_joined` / `listener_left` `{host,listener}` (to the host) · `listen_ended`
+`{message}` (a suggestion, only to the person it is for) · `listener_joined` / `listener_left` `{host,listener}` (to the host) · `listen_ended`
 `{host,listeners}` (to the people listening along). Blocked people's events are never delivered.
 
 ## Developing
@@ -369,7 +369,7 @@ cargo test --workspace          # unit tests and integration tests against a fak
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-The workspace has two crates: `activity-core` (protocol types, session tokens, presence and chat rules; no network) and
+The workspace has two crates: `activity-core` (protocol types, session tokens, presence and suggestion rules; no network) and
 `activity-server` (the HTTP and WebSocket service). [PLAN.md](PLAN.md) holds the design notes. Releases are made by
 pushing a tag such as `v0.2.0`: the workflow builds the static program, a checksum file and the Docker image.
 

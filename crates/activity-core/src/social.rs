@@ -1,11 +1,12 @@
-//! Reactions and chat: what is allowed, with no network involved.
+//! Reactions and suggestions: what is allowed, with no network involved.
 
 use serde::{Deserialize, Serialize};
 
-pub const MAX_CHAT_CHARS: usize = 500;
-/// At most this many chat messages per user in `CHAT_BURST_WINDOW_MS`.
-pub const CHAT_BURST: usize = 5;
-pub const CHAT_BURST_WINDOW_MS: u64 = 10_000;
+/// The words that travel with a suggestion (what the song is).
+pub const MAX_SUGGESTION_CHARS: usize = 500;
+/// At most this many suggestions per user in `SUGGESTION_BURST_WINDOW_MS`.
+pub const SUGGESTION_BURST: usize = 5;
+pub const SUGGESTION_BURST_WINDOW_MS: u64 = 10_000;
 /// At most this many song reactions per sender in `REACTION_BURST_WINDOW_MS`.
 pub const REACTION_BURST: usize = 20;
 pub const REACTION_BURST_WINDOW_MS: u64 = 60_000;
@@ -13,8 +14,8 @@ pub const REACTION_BURST_WINDOW_MS: u64 = 60_000;
 pub const REACTION_KEEP_MS: u64 = 7 * 24 * 3600 * 1000;
 /// The same reaction to the same song again is one reaction within this time, and news after it.
 pub const REACTION_REPEAT_MS: u64 = 3600 * 1000;
-/// Chat history is kept this long: two days. Older messages are removed whenever someone sends or reads the chat.
-pub const CHAT_KEEP_MS: u64 = 2 * 24 * 3600 * 1000;
+/// Suggestions are kept this long: two days. Older ones are removed whenever someone sends or reads suggestions.
+pub const SUGGESTION_KEEP_MS: u64 = 2 * 24 * 3600 * 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -46,51 +47,19 @@ impl ReactionKind {
     }
 }
 
-/// The message a chat message replies to: a short look at it. `from` and `body` are `None` when it was deleted.
+/// A song (or album, playlist, artist) one person suggests to another; only the two of them see it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReplyRef {
-    pub id: i64,
-    pub from: Option<String>,
-    pub body: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChatMessage {
+pub struct Suggestion {
     pub id: i64,
     pub from: String,
+    /// What it is, in words: the title and the artist.
     pub body: String,
     pub created_at_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reply: Option<ReplyRef>,
-    /// A whisper: only the writer and this person see it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub to: Option<String>,
-    /// A song suggested in a whisper (its id; the body says what it is).
+    pub to: String,
+    /// Its id. Only the notice that a party needs a newer app has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub song_id: Option<String>,
-    /// The emoji people attached to this message, each with how many and whether the viewer is one of them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reactions: Vec<MessageReaction>,
 }
-
-/// One emoji on a chat message.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MessageReaction {
-    pub emoji: String,
-    pub count: u32,
-    pub mine: bool,
-}
-
-/// Most different emoji one message can carry.
-pub const MAX_MESSAGE_EMOJI: usize = 20;
-
-/// Is `emoji` one single emoji (not text)?
-pub fn valid_emoji(emoji: &str) -> bool {
-    valid_reaction(&format!("emoji:{emoji}"))
-}
-
-/// How much of the replied-to message is shown (in characters).
-pub const REPLY_PREVIEW_CHARS: usize = 120;
 
 /// One name with a count, for the "most played" lists of a profile.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,7 +68,7 @@ pub struct Ranked {
     pub plays: u32,
 }
 
-/// What a person chooses to show on their profile (sent by their SoundEra while they share their activity). The
+/// What a person chooses to show on their profile (sent by their Vizamba while they share their activity). The
 /// service never sees the library itself, only these few numbers and names.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileSummary {
@@ -137,29 +106,9 @@ impl ProfileSummary {
     }
 }
 
-/// A chat text is trimmed and must be 1 to `MAX_CHAT_CHARS` characters with no control characters other than
-/// line breaks (which are kept as `\n`). Text is only ever shown by clients, never run or fetched.
-pub fn clean_chat_body(raw: &str) -> Result<String, &'static str> {
-    let body = raw.replace("\r\n", "\n");
-    let body = body.trim();
-    if body.is_empty() {
-        return Err("write something first");
-    }
-    if body.chars().count() > MAX_CHAT_CHARS {
-        return Err("that message is too long");
-    }
-    if body.chars().any(|c| c.is_control() && c != '\n') {
-        return Err("a message cannot have control characters");
-    }
-    if body.matches('\n').count() > 8 {
-        return Err("too many line breaks");
-    }
-    Ok(body.to_string())
-}
-
-/// Sliding-window limit for one user's chat messages: `times` holds the milliseconds of their recent messages.
-pub fn chat_allowed(times: &mut Vec<u64>, now_ms: u64) -> bool {
-    burst_allowed(times, now_ms, CHAT_BURST, CHAT_BURST_WINDOW_MS)
+/// Sliding-window limit for one user's suggestions: `times` holds the milliseconds of their recent ones.
+pub fn suggestion_allowed(times: &mut Vec<u64>, now_ms: u64) -> bool {
+    burst_allowed(times, now_ms, SUGGESTION_BURST, SUGGESTION_BURST_WINDOW_MS)
 }
 
 /// The same for song reactions.
@@ -190,19 +139,6 @@ mod tests {
     }
 
     #[test]
-    fn chat_text_is_cleaned_and_limited() {
-        assert_eq!(clean_chat_body("  hello  ").unwrap(), "hello");
-        assert_eq!(clean_chat_body("a\r\nb").unwrap(), "a\nb");
-        assert!(clean_chat_body("   ").is_err());
-        assert!(clean_chat_body(&"x".repeat(501)).is_err());
-        assert!(clean_chat_body(&"x".repeat(500)).is_ok());
-        assert!(clean_chat_body("bell\u{7}").is_err());
-        assert!(clean_chat_body("tab\there").is_err());
-        assert!(clean_chat_body(&"a\n".repeat(20)).is_err());
-        assert_eq!(clean_chat_body("héllo א 你好").unwrap(), "héllo א 你好");
-    }
-
-    #[test]
     fn a_profile_summary_is_limited() {
         let ok = ProfileSummary { plays: 10, liked: 2, playlists: 1, top_artists: vec![Ranked { name: "Fictional Band".into(), plays: 5 }], top_genres: vec![] };
         assert!(ok.validate().is_ok());
@@ -217,13 +153,13 @@ mod tests {
     }
 
     #[test]
-    fn the_chat_rate_limit_is_a_sliding_window() {
+    fn the_suggestion_rate_limit_is_a_sliding_window() {
         let mut t = Vec::new();
-        for i in 0..CHAT_BURST {
-            assert!(chat_allowed(&mut t, i as u64));
+        for i in 0..SUGGESTION_BURST {
+            assert!(suggestion_allowed(&mut t, i as u64));
         }
-        assert!(!chat_allowed(&mut t, 100));
-        assert!(chat_allowed(&mut t, CHAT_BURST_WINDOW_MS + 10)); // the first ones have slid out
+        assert!(!suggestion_allowed(&mut t, 100));
+        assert!(suggestion_allowed(&mut t, SUGGESTION_BURST_WINDOW_MS + 10)); // the first ones have slid out
     }
 }
 
@@ -288,18 +224,18 @@ mod reaction_tests {
             🍀 🍁 🍕 🍎 🍌 🍓 🍉 🍑 🥑 🌶️ 🍔 🍟 🌮 🍣 🍩 🍪 🎂 🍫 🍿 ☕ 🍺 🍷 🥂 🍾 🎵 🎶 🎤 🎧 🎸 🎹 \
             🥁 🎺 🎷 🎻 📻 🎼 🎉 🎊 🎁 🏆 🥇 ⚽ 🏀 🎮 🎲 🚀 ✈️ 🚗 🏠 💡 📱 💻 📷 🔔 🔑 💎 💰 🕯️ 🎈 🪩";
         for emoji in offered.split_whitespace() {
-            assert!(valid_emoji(emoji), "{emoji} {:?}", emoji.chars().collect::<Vec<_>>());
+            assert!(valid_reaction(&format!("emoji:{emoji}")), "{emoji} {:?}", emoji.chars().collect::<Vec<_>>());
         }
         // Flags, keycaps, skin tones and families, from a keyboard.
         for emoji in ["🇹🇷", "1️⃣", "#️⃣", "👍🏿", "👩‍👩‍👧‍👦", "🏳️‍🌈", "🏴\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}", "©️"] {
-            assert!(valid_emoji(emoji), "{emoji}");
+            assert!(valid_reaction(&format!("emoji:{emoji}")), "{emoji}");
         }
     }
 
     #[test]
     fn words_in_any_script_are_not_emoji() {
         for text in ["Привет", "你好", "こんにちは", "مرحبا", "éé", "∑∑", "ａｂｃ", "“hi”", "…", "🎉hi", "hi🎉", "\u{200d}", "\u{fe0f}", "12", "1"] {
-            assert!(!valid_emoji(text), "{text:?}");
+            assert!(!valid_reaction(&format!("emoji:{text}")), "{text:?}");
         }
     }
 }

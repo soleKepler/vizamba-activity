@@ -110,7 +110,7 @@ async fn main() {
             return;
         }
         Some("--help") | Some("-h") => {
-            println!("soundera-activity {}\n\nA companion service for SoundEra: live presence, follows, reactions, chat.\nConfigured with environment variables: NAVIDROME_URL (required), BIND, DATA_DIR, CLIENT_IP_HEADER (the header a reverse proxy puts each client address in), RUST_LOG, UPDATE_CHECK (off to stop the daily look for a newer version).\n\n  --health   ask the running service whether it is well (exit code 0 or 1)\n  --version  print the version\n  --check-update  say whether a newer version exists\n  --verify FILE SIG  check a downloaded release file against its signature\n  --remove-user NAME  delete everything kept about a person (uses DATA_DIR)\n  --rename-user OLD NEW  move a person's data to a new name (uses DATA_DIR)\n\nSee https://github.com/ennuiLife/SoundEra-Activity", env!("CARGO_PKG_VERSION"));
+            println!("soundera-activity {}\n\nA companion service for Vizamba: live presence, follows, reactions, parties.\nConfigured with environment variables: NAVIDROME_URL (required), BIND, DATA_DIR, CLIENT_IP_HEADER (the header a reverse proxy puts each client address in), RUST_LOG, UPDATE_CHECK (off to stop the daily look for a newer version).\n\n  --health   ask the running service whether it is well (exit code 0 or 1)\n  --version  print the version\n  --check-update  say whether a newer version exists\n  --verify FILE SIG  check a downloaded release file against its signature\n  --remove-user NAME  delete everything kept about a person (uses DATA_DIR)\n  --rename-user OLD NEW  move a person's data to a new name (uses DATA_DIR)\n\nSee https://github.com/soleKepler/vizamba-activity", env!("CARGO_PKG_VERSION"));
             return;
         }
         Some(other) => {
@@ -120,7 +120,7 @@ async fn main() {
         None => {}
     }
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).init();
-    tracing::info!("SoundEra Activity {} ({} {}) starting", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
+    tracing::info!("Vizamba Activity {} ({} {}) starting", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
     let config = match Config::from_env() {
         Ok(c) => c,
         Err(e) => {
@@ -159,7 +159,7 @@ async fn main() {
             }
         });
     }
-    tracing::info!("SoundEra Activity {} is listening on {bind}, data in {}", env!("CARGO_PKG_VERSION"), config_dir.display());
+    tracing::info!("Vizamba Activity {} is listening on {bind}, data in {}", env!("CARGO_PKG_VERSION"), config_dir.display());
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let asked = shutdown_asked();
     tokio::spawn(async move {

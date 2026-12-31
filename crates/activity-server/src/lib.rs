@@ -1,4 +1,4 @@
-//! SoundEra Activity: login through Navidrome, then presence (what each person plays now) over HTTP and WebSocket.
+//! Vizamba Activity: login through Navidrome, then presence (what each person plays now) over HTTP and WebSocket.
 
 pub mod config;
 pub mod db;
@@ -48,7 +48,7 @@ const MAX_AVATAR_UPLOAD: usize = 4 * 1024 * 1024;
 /// The side of the stored square picture.
 const AVATAR_SIDE: u32 = 256;
 /// The most pixels an uploaded picture may have (4096 x 4096): what it takes in memory depends on this, not on the size
-/// of the file. SoundEra sends 512 x 512.
+/// of the file. Vizamba sends 512 x 512.
 const MAX_AVATAR_PIXELS: u64 = 4096 * 4096;
 /// The most memory the picture decoder may take.
 const MAX_AVATAR_ALLOC: u64 = 128 * 1024 * 1024;
@@ -65,8 +65,9 @@ pub enum Event {
     Presence { entry: activity_core::presence::PresenceEntry },
     PresenceEnded { user: String },
     Reaction { from: String, to: String, song_id: String, kind: String },
-    Chat { message: activity_core::ChatMessage },
-    ChatDeleted { id: i64 },
+    /// A suggestion (told to the person it is for). It is still called `chat` for the apps that listen for it.
+    #[serde(rename = "chat")]
+    Suggestion { message: activity_core::Suggestion },
     /// Someone started listening along with `host` (told to the host).
     ListenerJoined { host: String, listener: String },
     /// A listener stopped (told to the host).
@@ -85,25 +86,10 @@ impl Event {
             Event::Presence { entry } => entry.user != viewer && !blocked(&entry.user),
             Event::PresenceEnded { user } => user != viewer && !blocked(user),
             Event::Reaction { from, to, .. } => to == viewer && !blocked(from),
-            Event::Chat { message } => message.from != viewer && !blocked(&message.from) && message.to.as_deref().is_none_or(|t| t == viewer),
-            Event::ChatDeleted { .. } => true,
+            Event::Suggestion { message } => message.to == viewer && !blocked(&message.from),
             Event::ListenerJoined { host, .. } | Event::ListenerLeft { host, .. } => host == viewer,
             Event::ListenEnded { listeners, .. } => listeners.iter().any(|l| l == viewer),
         }
-    }
-
-    /// The event as `viewer` may see it: a chat message's quote is made once for everyone, so it is blanked here for
-    /// someone who has a block with the person quoted.
-    fn seen_by(mut self, viewer: &str, db: &rusqlite::Connection) -> Event {
-        if let Event::Chat { message } = &mut self {
-            if let Some(reply) = &mut message.reply {
-                if reply.from.as_deref().is_some_and(|who| db::either_blocked(db, viewer, who).unwrap_or(true)) {
-                    reply.from = None;
-                    reply.body = None;
-                }
-            }
-        }
-        self
     }
 }
 
@@ -124,7 +110,7 @@ pub struct AppState {
     events: broadcast::Sender<Event>,
     http: reqwest::Client,
     fails: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
-    chat_times: Arc<Mutex<HashMap<String, Vec<u64>>>>,
+    suggestion_times: Arc<Mutex<HashMap<String, Vec<u64>>>>,
     reaction_times: Arc<Mutex<HashMap<String, Vec<u64>>>>,
     avatar_jobs: Arc<tokio::sync::Semaphore>,
     /// Who listens along with whom: listener -> host. In memory, like presence.
@@ -146,7 +132,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(config: Config, key: SessionKey, db: rusqlite::Connection) -> AppState {
         let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build().expect("http client");
-        AppState { config: Arc::new(config), key, db: Arc::new(Mutex::new(db)), board: Arc::default(), events: broadcast::channel(256).0, http, fails: Arc::default(), chat_times: Arc::default(), reaction_times: Arc::default(), avatar_jobs: Arc::new(tokio::sync::Semaphore::new(AVATAR_AT_ONCE)), listens: Arc::default(), parties: Arc::default(), pairs: Arc::default(), devices: Arc::default(), bell: Arc::default(), sync_waits: Arc::default(), told_update: Arc::default() }
+        AppState { config: Arc::new(config), key, db: Arc::new(Mutex::new(db)), board: Arc::default(), events: broadcast::channel(256).0, http, fails: Arc::default(), suggestion_times: Arc::default(), reaction_times: Arc::default(), avatar_jobs: Arc::new(tokio::sync::Semaphore::new(AVATAR_AT_ONCE)), listens: Arc::default(), parties: Arc::default(), pairs: Arc::default(), devices: Arc::default(), bell: Arc::default(), sync_waits: Arc::default(), told_update: Arc::default() }
     }
 
     /// The address a request really comes from. Behind a reverse proxy every connection comes from the proxy, so the limits on
@@ -205,9 +191,8 @@ pub fn router(state: AppState) -> Router {
         .route("/activity/v1/follows/{user}", put(follow_user).delete(unfollow_user))
         .route("/activity/v1/feed", get(feed))
         .route("/activity/v1/reactions", get(list_reactions).post(post_reaction))
-        .route("/activity/v1/chat", get(list_chat).post(post_chat))
-        .route("/activity/v1/chat/{id}", axum::routing::delete(delete_chat))
-        .route("/activity/v1/chat/{id}/reactions", put(react_to_message))
+        // Suggestions keep the address they had when there was a chat: the released apps use it.
+        .route("/activity/v1/chat", get(list_suggestions).post(post_suggestion))
         .route("/activity/v1/profile", put(put_profile))
         .route("/activity/v1/profile/{user}", get(get_profile))
         .route("/activity/v1/avatar", put(put_avatar).delete(delete_avatar).layer(DefaultBodyLimit::max(MAX_AVATAR_UPLOAD)))
@@ -384,7 +369,7 @@ async fn stored_user(state: &AppState, typed: &str, credentials: &Credentials<'_
     Ok(first)
 }
 
-/// Both apps find themselves in a party and the chat by comparing with the name typed into them. Where the stored
+/// Both apps find themselves in a party and in suggestions by comparing with the name typed into them. Where the stored
 /// spelling differs, their own name is given back to them as they typed it.
 async fn own_name_as_typed(State(state): State<AppState>, request: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let path = request.uri().path();
@@ -873,76 +858,55 @@ async fn list_reactions(State(state): State<AppState>, headers: HeaderMap) -> Ap
 }
 
 #[derive(Deserialize)]
-struct ChatRequest {
-    body: String,
-    /// The id of the message this one replies to.
+struct SuggestionRequest {
+    /// What it is, in words.
     #[serde(default)]
-    reply_to: Option<i64>,
-    /// A whisper to this person: only they and the writer see it.
+    body: String,
     #[serde(default)]
     to: Option<String>,
-    /// A song suggested to `to` (a whisper that carries a song).
     #[serde(default)]
     song_id: Option<String>,
 }
 
-async fn post_chat(State(state): State<AppState>, headers: HeaderMap, Json(mut req): Json<ChatRequest>) -> ApiResult<Json<activity_core::ChatMessage>> {
+/// Suggest a song to one person. There is no chat: words without a song or a person are refused.
+async fn post_suggestion(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<SuggestionRequest>) -> ApiResult<Json<activity_core::Suggestion>> {
     let user = authed(&state, &headers)?;
-    let mut raw = req.body.clone();
-    if req.song_id.is_some() {
-        // A suggestion's text is the title from the song's tags, not something typed.
-        activity_core::clean_text(&mut raw, activity_core::social::MAX_CHAT_CHARS);
+    let (Some(to), Some(song_id)) = (req.to, req.song_id) else {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "a suggestion needs a song and a person"));
+    };
+    if song_id.is_empty() || song_id.len() > 128 || song_id.chars().any(char::is_control) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "a suggestion needs a song and a person"));
     }
-    let body = activity_core::social::clean_chat_body(&raw).map_err(|m| ApiError(StatusCode::BAD_REQUEST, m))?;
-    if let Some(to) = &mut req.to {
-        *to = stored_name(&state, to)?;
+    let mut body = req.body;
+    activity_core::clean_text(&mut body, activity_core::social::MAX_SUGGESTION_CHARS);
+    let body = body.trim().to_string();
+    if body.is_empty() {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "a suggestion says what it is"));
     }
+    let to = stored_name(&state, &to)?;
     let now = now_ms();
     {
-        let mut times = state.chat_times.lock().unwrap();
-        if !activity_core::social::chat_allowed(times.entry(user.clone()).or_default(), now) {
+        let mut times = state.suggestion_times.lock().unwrap();
+        if !activity_core::social::suggestion_allowed(times.entry(user.clone()).or_default(), now) {
             return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "slow down a little"));
         }
     }
-    let (id, reply) = {
+    let id = {
         let conn = state.db.lock().unwrap();
         db::touch_user(&conn, &user, now / 1000).map_err(internal)?;
-        if let Some(target) = req.reply_to {
-            // A reply to a whisper you cannot see looks the same as a reply to a message that is gone.
-            if !db::message_visible_to(&conn, target, &user).map_err(internal)? {
-                return Err(ApiError(StatusCode::BAD_REQUEST, "that message is gone"));
-            }
-            // A reply is for the room, and would put the whisper's words in front of everyone.
-            if db::is_whisper(&conn, target).map_err(internal)? {
-                return Err(ApiError(StatusCode::BAD_REQUEST, "a whisper cannot be answered in the room"));
-            }
+        if to.eq_ignore_ascii_case(&user) {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "you cannot suggest something to yourself"));
         }
-        if req.song_id.as_ref().is_some_and(|s| s.is_empty() || s.len() > 128 || s.chars().any(char::is_control)) || (req.song_id.is_some() && req.to.is_none()) {
-            return Err(ApiError(StatusCode::BAD_REQUEST, "a suggestion needs a song and a person"));
+        if !db::user_exists(&conn, &to).map_err(internal)? {
+            return Err(ApiError(StatusCode::NOT_FOUND, "that person has not used the activity service yet"));
         }
-        if let Some(to) = &req.to {
-            if to.eq_ignore_ascii_case(&user) {
-                return Err(ApiError(StatusCode::BAD_REQUEST, "you cannot whisper to yourself"));
-            }
-            if req.reply_to.is_some() {
-                return Err(ApiError(StatusCode::BAD_REQUEST, "a whisper cannot be a reply"));
-            }
-            if !db::user_exists(&conn, to).map_err(internal)? {
-                return Err(ApiError(StatusCode::NOT_FOUND, "that person has not used the activity service yet"));
-            }
-            if db::is_blocked(&conn, &user, to).map_err(internal)? || db::is_blocked(&conn, to, &user).map_err(internal)? {
-                return Err(ApiError(StatusCode::FORBIDDEN, "you cannot whisper to that person"));
-            }
+        if db::either_blocked(&conn, &user, &to).map_err(internal)? {
+            return Err(ApiError(StatusCode::FORBIDDEN, "you cannot suggest something to that person"));
         }
-        let id = db::add_message(&conn, &user, &body, req.reply_to, req.to.as_deref(), req.song_id.as_deref(), now, activity_core::social::CHAT_KEEP_MS).map_err(internal)?;
-        let reply = match req.reply_to {
-            Some(target) => Some(db::reply_ref(&conn, target, &user).map_err(internal)?),
-            None => None,
-        };
-        (id, reply)
+        db::add_suggestion(&conn, &user, &to, &body, Some(&song_id), now, activity_core::social::SUGGESTION_KEEP_MS).map_err(internal)?
     };
-    let message = activity_core::ChatMessage { id, from: user, body, created_at_ms: now, reply, to: req.to.clone(), song_id: req.song_id.clone(), reactions: Vec::new() };
-    let _ = state.events.send(Event::Chat { message: message.clone() });
+    let message = activity_core::Suggestion { id, from: user, body, created_at_ms: now, to, song_id: Some(song_id) };
+    let _ = state.events.send(Event::Suggestion { message: message.clone() });
     Ok(Json(message))
 }
 
@@ -1077,28 +1041,19 @@ async fn get_avatar(State(state): State<AppState>, headers: HeaderMap, axum::ext
 }
 
 #[derive(Deserialize)]
-struct ChatQuery {
+struct SuggestionQuery {
     #[serde(default)]
     after: i64,
     limit: Option<u32>,
 }
 
-async fn list_chat(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<ChatQuery>) -> ApiResult<Json<Vec<activity_core::ChatMessage>>> {
+async fn list_suggestions(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<SuggestionQuery>) -> ApiResult<Json<Vec<activity_core::Suggestion>>> {
     let user = authed(&state, &headers)?;
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let conn = state.db.lock().unwrap();
-    // Reading also clears what is older than the history limit, so nothing old is shown while the chat is quiet.
-    db::prune_messages(&conn, now_ms(), activity_core::social::CHAT_KEEP_MS).map_err(internal)?;
-    Ok(Json(db::messages_for(&conn, &user, q.after, limit).map_err(internal)?))
-}
-
-async fn delete_chat(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<i64>) -> ApiResult<StatusCode> {
-    let user = authed(&state, &headers)?;
-    if !db::delete_own_message(&state.db.lock().unwrap(), &user, id).map_err(internal)? {
-        return Err(ApiError(StatusCode::NOT_FOUND, "no such message of yours"));
-    }
-    let _ = state.events.send(Event::ChatDeleted { id });
-    Ok(StatusCode::NO_CONTENT)
+    // Reading also clears what is too old, so nothing old is shown while nobody suggests anything.
+    db::prune_suggestions(&conn, now_ms(), activity_core::social::SUGGESTION_KEEP_MS).map_err(internal)?;
+    Ok(Json(db::suggestions_for(&conn, &user, q.after, limit).map_err(internal)?))
 }
 
 async fn list_blocks(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Vec<String>>> {
@@ -1175,7 +1130,7 @@ async fn ws_loop(state: AppState, user: String, expires: u64, mut socket: WebSoc
                         let conn = state.db.lock().unwrap();
                         // A user who has been removed hears nothing more.
                         if !matches!(db::user_since(&conn, &user), Ok(Some(_))) { break }
-                        event.is_for(&user, &conn).then(|| event.seen_by(&user, &conn))
+                        event.is_for(&user, &conn).then_some(event)
                     };
                     let Some(event) = event else { continue };
                     let Ok(text) = serde_json::to_string(&event) else { continue };
@@ -1380,7 +1335,7 @@ async fn party_accept(State(state): State<AppState>, headers: HeaderMap, axum::e
     }
     let accepted = state.parties.lock().unwrap().accept(&user, id, now_ms());
     if accepted == Err(activity_core::party::PartyError::NeedsUpdate) {
-        // An old app shows its own words for a refused call, which would mislead: a whisper from the DJ says what to do.
+        // An old app shows its own words for a refused call, which would mislead: a line from the DJ says what to do.
         let leader = state.parties.lock().unwrap().leader_of_party(id);
         let first = {
             let mut told = state.told_update.lock().unwrap();
@@ -1392,7 +1347,7 @@ async fn party_accept(State(state): State<AppState>, headers: HeaderMap, axum::e
         };
         if let (Some(leader), true) = (leader, first) {
             let conn = state.db.lock().unwrap();
-            let _ = db::add_message(&conn, &leader, "This party needs a newer SoundEra. Update to join.", None, Some(&user), None, now_ms(), activity_core::social::CHAT_KEEP_MS);
+            let _ = db::add_suggestion(&conn, &leader, &user, "This party needs a newer app: update to Vizamba to join.", None, now_ms(), activity_core::social::SUGGESTION_KEEP_MS);
         }
     }
     let view = accepted.map_err(party_error)?;
@@ -1427,29 +1382,6 @@ async fn party_kick(State(state): State<AppState>, headers: HeaderMap, axum::ext
     let view = state.parties.lock().unwrap().kick(&user, &target).map_err(party_error)?;
     party_changed(&state);
     Ok(Json(view))
-}
-
-#[derive(Deserialize)]
-struct MessageReactionRequest {
-    emoji: String,
-}
-
-/// Put an emoji on a chat message you can see, or take yours off again (the same call twice).
-async fn react_to_message(State(state): State<AppState>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<i64>, Json(req): Json<MessageReactionRequest>) -> ApiResult<StatusCode> {
-    let user = authed(&state, &headers)?;
-    if !activity_core::social::valid_emoji(&req.emoji) {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "that is not one emoji"));
-    }
-    let conn = state.db.lock().unwrap();
-    // A message you cannot see (a whisper for others) looks the same as one that is gone.
-    if !db::message_visible_to(&conn, id, &user).map_err(internal)? {
-        return Err(ApiError(StatusCode::NOT_FOUND, "that message is gone"));
-    }
-    db::touch_user(&conn, &user, now_ms() / 1000).map_err(internal)?;
-    match db::toggle_message_reaction(&conn, id, &user, &req.emoji).map_err(internal)? {
-        Some(_) => Ok(StatusCode::NO_CONTENT),
-        None => Err(ApiError(StatusCode::CONFLICT, "that message has enough different emoji")),
-    }
 }
 
 // ---- Mixes. People who switch sharing on send what they listen to; from the others' comes the day's candidates.

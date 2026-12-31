@@ -9,7 +9,7 @@ pub mod social;
 
 pub use presence::{PlayState, PresenceBoard, PresenceUpdate, PRESENCE_TTL_MS};
 pub use session::SessionKey;
-pub use social::{ChatMessage, ProfileSummary, ReactionKind, Ranked, ReplyRef};
+pub use social::{ProfileSummary, Ranked, ReactionKind, Suggestion};
 
 /// Makes a text that is only shown (mostly from a music file's tags) fit to keep: control characters become spaces and
 /// what is too long is cut. Refusing it instead would fail the whole call over one odd tag. Never for ids.

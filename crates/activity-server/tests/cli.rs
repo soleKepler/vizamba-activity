@@ -40,10 +40,9 @@ fn seed(conn: &rusqlite::Connection) {
     db::follow(conn, "alice", "cara", 1).unwrap();
     db::block(conn, "cara", "bob").unwrap();
     db::add_reaction(conn, "bob", "alice", "s1", "fire", 10).unwrap();
-    let said = db::add_message(conn, "bob", "hello", None, None, None, 10, u64::MAX).unwrap();
-    db::add_message(conn, "alice", "for bob", None, Some("bob"), None, 11, u64::MAX).unwrap();
-    db::add_message(conn, "alice", "for all", None, None, None, 12, u64::MAX).unwrap();
-    db::toggle_message_reaction(conn, said, "alice", "🎉").unwrap();
+    db::add_suggestion(conn, "bob", "alice", "from bob", Some("s1"), 10, u64::MAX).unwrap();
+    db::add_suggestion(conn, "alice", "bob", "for bob", Some("s1"), 11, u64::MAX).unwrap();
+    db::add_suggestion(conn, "alice", "cara", "for cara", Some("s1"), 12, u64::MAX).unwrap();
     db::put_avatar(conn, "bob", b"png", 1).unwrap();
     db::put_profile(conn, "bob", "{}", 1).unwrap();
     db::put_listening(conn, "bob", "2026-01-01", "[]").unwrap();
@@ -53,7 +52,7 @@ fn seed(conn: &rusqlite::Connection) {
 
 /// How many rows anywhere name `user`.
 fn rows_naming(conn: &rusqlite::Connection, user: &str) -> i64 {
-    let columns = [("users", "name"), ("follows", "follower"), ("follows", "followee"), ("blocks", "blocker"), ("blocks", "blocked"), ("reactions", "from_user"), ("reactions", "to_user"), ("messages", "from_user"), ("messages", "to_user"), ("message_reactions", "user"), ("avatars", "user"), ("profiles", "user"), ("listening", "user"), ("day_lists", "user"), ("mix_playlists", "user")];
+    let columns = [("users", "name"), ("follows", "follower"), ("follows", "followee"), ("blocks", "blocker"), ("blocks", "blocked"), ("reactions", "from_user"), ("reactions", "to_user"), ("messages", "from_user"), ("messages", "to_user"), ("avatars", "user"), ("profiles", "user"), ("listening", "user"), ("day_lists", "user"), ("mix_playlists", "user")];
     columns.iter().map(|(t, c)| conn.query_row(&format!("SELECT COUNT(*) FROM {t} WHERE {c} = ?1"), [user], |r| r.get::<_, i64>(0)).unwrap()).sum()
 }
 
@@ -69,8 +68,7 @@ fn a_person_can_be_removed_with_everything_kept_about_them() {
     let conn = data.open();
     assert_eq!(rows_naming(&conn, "bob"), 0);
     assert_eq!(db::following(&conn, "alice").unwrap(), ["cara"], "the others keep theirs");
-    assert_eq!(db::messages_for(&conn, "alice", 0, 50).unwrap().iter().map(|m| m.body.clone()).collect::<Vec<_>>(), ["for all"]);
-    assert_eq!(conn.query_row("SELECT COUNT(*) FROM message_reactions", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "nothing left on his message");
+    assert_eq!(db::suggestions_for(&conn, "alice", 0, 50).unwrap().iter().map(|m| m.body.clone()).collect::<Vec<_>>(), ["for cara"]);
 }
 
 #[test]

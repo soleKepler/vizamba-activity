@@ -249,10 +249,10 @@ impl Service {
     async fn react(&self, session: &str, to: &str, song_id: &str, kind: &str) -> reqwest::Response {
         self.http.post(format!("{}/reactions", self.base)).bearer_auth(session).json(&json!({"to": to, "song_id": song_id, "kind": kind})).send().await.unwrap()
     }
-    async fn chat(&self, session: &str, body: &str) -> reqwest::Response {
-        self.http.post(format!("{}/chat", self.base)).bearer_auth(session).json(&json!({"body": body})).send().await.unwrap()
+    async fn suggest(&self, session: &str, to: &str, body: &str) -> reqwest::Response {
+        self.http.post(format!("{}/chat", self.base)).bearer_auth(session).json(&json!({"body": body, "to": to, "song_id": "s1"})).send().await.unwrap()
     }
-    async fn messages(&self, session: &str) -> Vec<Value> {
+    async fn suggestions(&self, session: &str) -> Vec<Value> {
         self.http.get(format!("{}/chat", self.base)).bearer_auth(session).send().await.unwrap().json().await.unwrap()
     }
 }
@@ -284,69 +284,112 @@ async fn a_reaction_reaches_only_the_person_playing_the_song() {
 }
 
 #[tokio::test]
-async fn chat_is_posted_listed_limited_and_deleted_only_by_its_writer() {
+async fn suggestions_are_listed_for_their_two_people_oldest_first() {
     let s = start().await;
-    let (a, b) = (s.login("alice").await, s.login("bob").await);
-    let r = s.chat(&a, "  hello everyone  ").await;
+    let (a, b, c) = (s.login("alice").await, s.login("bob").await, s.login("cara").await);
+    let r = s.suggest(&a, "bob", "One · Fictional Band").await;
     assert_eq!(r.status(), 200);
     let first: Value = r.json().await.unwrap();
-    assert_eq!((first["from"].as_str(), first["body"].as_str()), (Some("alice"), Some("hello everyone")));
-    s.chat(&b, "hi alice").await;
-    let list = s.messages(&b).await;
-    assert_eq!(list.iter().map(|m| m["body"].as_str().unwrap()).collect::<Vec<_>>(), ["hello everyone", "hi alice"]);
+    // The very fields the released apps read.
+    let created = first["created_at_ms"].clone();
+    assert_eq!(first, json!({"id": first["id"], "from": "alice", "body": "One · Fictional Band", "created_at_ms": created, "to": "bob", "song_id": "s1"}));
+    s.suggest(&b, "alice", "Two").await;
+    for who in [&a, &b] {
+        assert_eq!(s.suggestions(who).await.iter().map(|m| m["body"].as_str().unwrap().to_string()).collect::<Vec<_>>(), ["One · Fictional Band", "Two"]);
+    }
+    assert!(s.suggestions(&c).await.is_empty(), "cara must not see them");
     // After an id, only newer ones.
     let id = first["id"].as_i64().unwrap();
     let newer: Vec<Value> = s.http.get(format!("{}/chat?after={id}", s.base)).bearer_auth(&a).send().await.unwrap().json().await.unwrap();
     assert_eq!(newer.len(), 1);
-    // Bad text.
-    assert_eq!(s.chat(&a, "   ").await.status(), 400);
-    assert_eq!(s.chat(&a, &"x".repeat(501)).await.status(), 400);
-    assert_eq!(s.chat(&a, "bell\u{7}").await.status(), 400);
-    // Only the writer can delete.
-    assert_eq!(s.http.delete(format!("{}/chat/{id}", s.base)).bearer_auth(&b).send().await.unwrap().status(), 404);
-    assert_eq!(s.http.delete(format!("{}/chat/{id}", s.base)).bearer_auth(&a).send().await.unwrap().status(), 204);
-    assert_eq!(s.messages(&b).await.len(), 1);
+    assert_eq!(s.suggest(&a, "bob", "   ").await.status(), 400);
+    assert_eq!(s.suggest(&a, "nobody", "One").await.status(), 404);
 }
 
 #[tokio::test]
-async fn chat_is_rate_limited_per_person() {
+async fn there_is_no_chat() {
+    let s = start().await;
+    let (a, b) = (s.login("alice").await, s.login("bob").await);
+    // Words for everyone, words for one person, a song for everyone.
+    assert_eq!(s.post_json(&a, "/chat", json!({"body": "hello everyone"})).await.status(), 400);
+    assert_eq!(s.post_json(&a, "/chat", json!({"body": "psst", "to": "bob"})).await.status(), 400);
+    assert_eq!(s.post_json(&a, "/chat", json!({"body": "One", "song_id": "s1"})).await.status(), 400);
+    assert!(s.suggestions(&a).await.is_empty() && s.suggestions(&b).await.is_empty());
+    // Nothing can be deleted, answered or decorated.
+    let id = s.suggest(&a, "bob", "One").await.json::<Value>().await.unwrap()["id"].as_i64().unwrap();
+    assert_eq!(s.call(reqwest::Method::DELETE, &format!("/chat/{id}"), &a, None).await.status(), 404);
+    assert_eq!(s.call(reqwest::Method::PUT, &format!("/chat/{id}/reactions"), &b, Some(json!({"emoji": "🎉"}))).await.status(), 404);
+}
+
+#[test]
+fn what_people_wrote_in_the_chat_of_an_older_version_is_deleted_and_suggestions_stay() {
+    let dir = std::env::temp_dir().join(format!("activity-old-chat-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("old.db");
+    {
+        // The tables as 0.7.0 leaves them.
+        let old = rusqlite::Connection::open(&file).unwrap();
+        old.execute_batch(
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, from_user TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL, reply_to INTEGER, to_user TEXT, song_id TEXT);
+             CREATE TABLE message_reactions (message_id INTEGER NOT NULL, user TEXT NOT NULL, emoji TEXT NOT NULL, PRIMARY KEY (message_id, user, emoji));
+             INSERT INTO messages (from_user, body, created_at) VALUES ('alice', 'to the room', 1);
+             INSERT INTO messages (from_user, body, created_at, to_user) VALUES ('alice', 'a whisper', 1, 'bob');
+             INSERT INTO messages (from_user, body, created_at, to_user, song_id) VALUES ('alice', 'One', 1, 'bob', 's1');
+             INSERT INTO message_reactions VALUES (1, 'bob', 'x');",
+        )
+        .unwrap();
+    }
+    for _ in 0..2 {
+        let conn = db::open(&file).unwrap();
+        let kept: Vec<String> = db::suggestions_for(&conn, "bob", 0, 50).unwrap().into_iter().map(|m| m.body).collect();
+        assert_eq!(kept, ["One"]);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        // And a new one can be kept in the old table.
+        let id = db::add_suggestion(&conn, "bob", "cara", "Two", Some("s2"), 2, u64::MAX).unwrap();
+        conn.execute("DELETE FROM messages WHERE id = ?1", [id]).unwrap();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn suggestions_are_rate_limited_per_person() {
     let s = start().await;
     let (a, b) = (s.login("alice").await, s.login("bob").await);
     for i in 0..5 {
-        assert_eq!(s.chat(&a, &format!("m{i}")).await.status(), 200);
+        assert_eq!(s.suggest(&a, "bob", &format!("m{i}")).await.status(), 200);
     }
-    assert_eq!(s.chat(&a, "one too many").await.status(), 429);
-    assert_eq!(s.chat(&b, "bob is not limited by alice").await.status(), 200);
+    assert_eq!(s.suggest(&a, "bob", "one too many").await.status(), 429);
+    assert_eq!(s.suggest(&b, "alice", "bob is not limited by alice").await.status(), 200);
 }
 
 #[tokio::test]
-async fn chat_goes_live_to_others_but_not_to_the_writer() {
+async fn a_suggestion_goes_live_only_to_the_person_it_is_for() {
     let s = start().await;
-    let (a, b) = (s.login("alice").await, s.login("bob").await);
+    let (a, b, c) = (s.login("alice").await, s.login("bob").await, s.login("cara").await);
     let mut ws_a = s.socket(&a).await;
     let mut ws_b = s.socket(&b).await;
-    let id = s.chat(&a, "hello").await.json::<Value>().await.unwrap()["id"].as_i64().unwrap();
+    let mut ws_c = s.socket(&c).await;
+    s.suggest(&a, "bob", "One").await;
     let v = next_event(&mut ws_b).await;
-    assert_eq!((v["type"].as_str(), v["message"]["body"].as_str()), (Some("chat"), Some("hello")));
+    assert_eq!((v["type"].as_str(), v["message"]["body"].as_str()), (Some("chat"), Some("One")));
     nothing_more(&mut ws_a).await;
-    s.http.delete(format!("{}/chat/{id}", s.base)).bearer_auth(&a).send().await.unwrap();
-    assert_eq!(next_event(&mut ws_b).await, json!({"type": "chat_deleted", "id": id}));
+    nothing_more(&mut ws_c).await;
 }
 
 #[tokio::test]
-async fn blocking_hides_chat_reactions_presence_and_follows_both_ways() {
+async fn blocking_hides_suggestions_reactions_presence_and_follows_both_ways() {
     let s = start().await;
     let (a, b) = (s.login("alice").await, s.login("bob").await);
     s.put_presence(&b, Service::song("Two")).await;
     s.http.put(format!("{}/follows/bob", s.base)).bearer_auth(&a).send().await.unwrap();
-    s.chat(&b, "annoying message").await;
+    s.suggest(&b, "alice", "annoying song").await;
     assert_eq!(s.http.put(format!("{}/blocks/alice", s.base)).bearer_auth(&a).send().await.unwrap().status(), 400);
     assert_eq!(s.http.put(format!("{}/blocks/bob", s.base)).bearer_auth(&a).send().await.unwrap().status(), 204);
     let blocks: Vec<String> = s.http.get(format!("{}/blocks", s.base)).bearer_auth(&a).send().await.unwrap().json().await.unwrap();
     assert_eq!(blocks, ["bob"]);
-    // Alice no longer sees Bob's chat, presence or feed entry, and Bob no longer sees Alice's presence either way.
-    assert!(s.messages(&a).await.is_empty());
-    assert_eq!(s.messages(&b).await.len(), 1, "bob still sees the room");
+    // Alice no longer sees Bob's suggestions, presence or feed entry, and Bob no longer sees Alice's presence either way.
+    assert!(s.suggestions(&a).await.is_empty());
+    assert_eq!(s.suggestions(&b).await.len(), 1, "bob still sees what he sent");
     assert!(s.presence(&a).await.is_empty());
     s.put_presence(&a, Service::song("One")).await;
     assert!(s.presence(&b).await.is_empty());
@@ -358,7 +401,7 @@ async fn blocking_hides_chat_reactions_presence_and_follows_both_ways() {
     assert!(inbox.is_empty(), "the blocked person's reaction is dropped without telling them");
     // Unblocking brings it all back.
     s.http.delete(format!("{}/blocks/bob", s.base)).bearer_auth(&a).send().await.unwrap();
-    assert_eq!(s.messages(&a).await.len(), 1);
+    assert_eq!(s.suggestions(&a).await.len(), 1);
     assert_eq!(s.presence(&a).await.len(), 1);
 }
 
@@ -426,40 +469,6 @@ async fn listeners_are_let_go_when_the_host_stops_or_blocks() {
     s.http.put(format!("{}/blocks/alice", s.base)).bearer_auth(&b).send().await.unwrap();
     assert_eq!(s.listen_state(&a).await["listening_to"], json!(null));
     assert_eq!(s.http.put(format!("{}/listen/bob", s.base)).bearer_auth(&a).send().await.unwrap().status(), 409);
-}
-
-#[tokio::test]
-async fn a_chat_reply_carries_a_short_look_at_the_message_it_answers() {
-    let s = start().await;
-    let (a, b) = (s.login("alice").await, s.login("bob").await);
-    let first: Value = s.chat(&a, "Who wants to hear the new album tonight?").await.json().await.unwrap();
-    let id = first["id"].as_i64().unwrap();
-    assert!(first.get("reply").is_none(), "a plain message has no reply field");
-    let r = s.http.post(format!("{}/chat", s.base)).bearer_auth(&b).json(&json!({"body": "Me!", "reply_to": id})).send().await.unwrap();
-    assert_eq!(r.status(), 200);
-    let reply: Value = r.json().await.unwrap();
-    assert_eq!(reply["reply"], json!({"id": id, "from": "alice", "body": "Who wants to hear the new album tonight?"}));
-    // The list carries it too, and a gone message is said to be gone instead of being invented.
-    let list = s.messages(&a).await;
-    assert_eq!(list[1]["reply"]["from"], "alice");
-    assert_eq!(s.http.delete(format!("{}/chat/{id}", s.base)).bearer_auth(&a).send().await.unwrap().status(), 204);
-    let list = s.messages(&b).await;
-    assert_eq!(list.len(), 1);
-    assert_eq!(list[0]["reply"], json!({"id": id, "from": null, "body": null}));
-    // Replying to a message that does not exist is refused.
-    let r = s.http.post(format!("{}/chat", s.base)).bearer_auth(&b).json(&json!({"body": "hello?", "reply_to": 9999})).send().await.unwrap();
-    assert_eq!(r.status(), 400);
-}
-
-#[tokio::test]
-async fn a_chat_reply_is_pushed_live_with_its_reference() {
-    let s = start().await;
-    let (a, b) = (s.login("alice").await, s.login("bob").await);
-    let id = s.chat(&a, "first").await.json::<Value>().await.unwrap()["id"].as_i64().unwrap();
-    let mut ws_a = s.socket(&a).await;
-    s.http.post(format!("{}/chat", s.base)).bearer_auth(&b).json(&json!({"body": "second", "reply_to": id})).send().await.unwrap();
-    let v = next_event(&mut ws_a).await;
-    assert_eq!((v["type"].as_str(), v["message"]["reply"]["body"].as_str()), (Some("chat"), Some("first")));
 }
 
 fn summary() -> Value {
@@ -599,34 +608,23 @@ async fn a_party_has_a_dj_who_alone_passes_the_lead_and_only_followed_people_can
 }
 
 #[tokio::test]
-async fn any_emoji_can_be_a_reaction_and_a_whisper_is_seen_only_by_its_two_people() {
+async fn any_emoji_can_be_a_reaction_and_a_block_ends_suggestions() {
     let s = start().await;
-    let (a, b, c) = (s.login("alice").await, s.login("bob").await, s.login("cara").await);
+    let (a, b) = (s.login("alice").await, s.login("bob").await);
     s.put_presence(&b, Service::song("Two")).await;
     assert_eq!(s.react(&a, "bob", "s1", "emoji:🎉").await.status(), 204);
     assert_eq!(s.react(&a, "bob", "s1", "emoji:hello").await.status(), 400);
     let inbox: Vec<Value> = s.http.get(format!("{}/reactions", s.base)).bearer_auth(&b).send().await.unwrap().json().await.unwrap();
     assert_eq!(inbox[0]["kind"], "emoji:🎉");
-    // Whispers: refused to yourself, to strangers and as replies; seen by the two only.
-    let whisper = |from: String, to: &str, body: &str| {
-        let (http, base, to, body) = (s.http.clone(), s.base.clone(), to.to_string(), body.to_string());
-        async move { http.post(format!("{base}/chat")).bearer_auth(from).json(&json!({"body": body, "to": to})).send().await.unwrap() }
-    };
-    assert_eq!(whisper(a.clone(), "alice", "hi").await.status(), 400);
-    assert_eq!(whisper(a.clone(), "nobody", "hi").await.status(), 404);
-    let r = whisper(a.clone(), "bob", "psst").await;
-    assert_eq!(r.status(), 200);
-    assert_eq!(r.json::<Value>().await.unwrap()["to"], "bob");
-    assert_eq!(s.messages(&a).await.len(), 1);
-    assert_eq!(s.messages(&b).await.len(), 1);
-    assert!(s.messages(&c).await.is_empty(), "cara must not see it");
-    // Blocking ends whispers both ways.
+    // Blocking ends suggestions both ways.
+    assert_eq!(s.suggest(&a, "bob", "One").await.status(), 200);
     s.http.put(format!("{}/blocks/alice", s.base)).bearer_auth(&b).send().await.unwrap();
-    assert_eq!(whisper(a.clone(), "bob", "again").await.status(), 403);
+    assert_eq!(s.suggest(&a, "bob", "again").await.status(), 403);
+    assert_eq!(s.suggest(&b, "alice", "again").await.status(), 403);
 }
 
 #[tokio::test]
-async fn a_song_suggestion_is_a_whisper_that_carries_the_song() {
+async fn a_suggestion_needs_a_song_and_another_person() {
     let s = start().await;
     let (a, b, c) = (s.login("alice").await, s.login("bob").await, s.login("cara").await);
     let post = |from: String, body: Value| {
@@ -638,48 +636,16 @@ async fn a_song_suggestion_is_a_whisper_that_carries_the_song() {
     assert_eq!(post(a.clone(), json!({"body": "Two", "song_id": "s1", "to": "alice"})).await.status(), 400);
     assert_eq!(post(a.clone(), json!({"body": "Two", "song_id": "", "to": "bob"})).await.status(), 400);
     assert_eq!(post(a.clone(), json!({"body": "Two", "song_id": "s1", "to": "bob"})).await.status(), 200);
-    let got = s.messages(&b).await;
+    let got = s.suggestions(&b).await;
     assert_eq!((got[0]["song_id"].as_str(), got[0]["to"].as_str()), (Some("s1"), Some("bob")));
-    assert!(s.messages(&c).await.is_empty());
+    assert!(s.suggestions(&c).await.is_empty());
 }
 
 #[tokio::test]
-async fn nobody_can_quote_a_whisper_they_cannot_see_or_block_themselves_in_another_case() {
+async fn nobody_can_block_themselves_in_another_case() {
     let s = start().await;
-    let (a, b, c) = (s.login("alice").await, s.login("bob").await, s.login("cara").await);
-    let post = |from: String, body: Value| {
-        let (http, base) = (s.http.clone(), s.base.clone());
-        async move { http.post(format!("{base}/chat")).bearer_auth(from).json(&body).send().await.unwrap() }
-    };
-    let id = post(a.clone(), json!({"body": "psst", "to": "bob"})).await.json::<Value>().await.unwrap()["id"].as_i64().unwrap();
-    assert_eq!(post(c.clone(), json!({"body": "what?", "reply_to": id})).await.status(), 400, "cara cannot see it");
-    assert_eq!(post(b.clone(), json!({"body": "ok", "reply_to": id})).await.status(), 400, "nor can bob: a reply is read by the room");
+    let a = s.login("alice").await;
     assert_eq!(s.http.put(format!("{}/blocks/ALICE", s.base)).bearer_auth(&a).send().await.unwrap().status(), 400);
-}
-
-#[tokio::test]
-async fn an_emoji_sticks_to_the_message_and_the_same_call_takes_it_off() {
-    let s = start().await;
-    let (a, b, c) = (s.login("alice").await, s.login("bob").await, s.login("cara").await);
-    let id = s.chat(&a, "hello").await.json::<Value>().await.unwrap()["id"].as_i64().unwrap();
-    let react = |who: String, id: i64, emoji: &str| {
-        let (http, base, emoji) = (s.http.clone(), s.base.clone(), emoji.to_string());
-        async move { http.put(format!("{base}/chat/{id}/reactions")).bearer_auth(who).json(&json!({"emoji": emoji})).send().await.unwrap() }
-    };
-    assert_eq!(react(b.clone(), id, "hi").await.status(), 400, "text is not an emoji");
-    assert_eq!(react(b.clone(), 9999, "🎉").await.status(), 404);
-    assert_eq!(react(b.clone(), id, "🎉").await.status(), 204);
-    assert_eq!(react(c.clone(), id, "🎉").await.status(), 204);
-    assert_eq!(react(c.clone(), id, "🔥").await.status(), 204);
-    let seen = s.messages(&b).await;
-    assert_eq!(seen[0]["reactions"], json!([{"emoji": "🎉", "count": 2, "mine": true}, {"emoji": "🔥", "count": 1, "mine": false}]));
-    // The same emoji again takes it off.
-    assert_eq!(react(b.clone(), id, "🎉").await.status(), 204);
-    assert_eq!(s.messages(&a).await[0]["reactions"], json!([{"emoji": "🎉", "count": 1, "mine": false}, {"emoji": "🔥", "count": 1, "mine": false}]));
-    // A whisper's emoji are for its two people.
-    let w = s.http.post(format!("{}/chat", s.base)).bearer_auth(&a).json(&json!({"body": "psst", "to": "bob"})).send().await.unwrap().json::<Value>().await.unwrap()["id"].as_i64().unwrap();
-    assert_eq!(react(c.clone(), w, "🎉").await.status(), 404);
-    assert_eq!(react(b.clone(), w, "🎉").await.status(), 204);
 }
 
 #[tokio::test]
@@ -889,16 +855,16 @@ async fn the_djs_state_reaches_waiting_members_and_old_apps_are_told_to_update()
     assert_eq!(got["sync"]["revision"], got["revision"]);
     // Only the DJ writes.
     assert_eq!(new(reqwest::Method::PUT, "/party/sync", &b).body("{}").send().await.unwrap().status(), 403);
-    // An old app (no header) cannot join a party with a shared state, and gets a whisper saying why.
+    // An old app (no header) cannot join a party with a shared state, and gets a line from the DJ saying why.
     new(reqwest::Method::PUT, "/party/invite/cara", &a).send().await.unwrap();
     let old = |method: reqwest::Method, path: &str| s.http.request(method, format!("{}{path}", s.base)).bearer_auth(&c);
     assert_eq!(old(reqwest::Method::PUT, &format!("/party/accept/{id}")).send().await.unwrap().status(), 426);
     let chat = old(reqwest::Method::GET, "/chat").send().await.unwrap().json::<Value>().await.unwrap();
-    assert!(chat.as_array().unwrap().iter().any(|m| m["body"].as_str().unwrap_or("").contains("newer SoundEra") && m["to"] == "cara"), "{chat}");
-    // Trying again does not whisper again: an old app cannot fill the DJ's chat.
+    assert!(chat.as_array().unwrap().iter().any(|m| m["body"].as_str().unwrap_or("").contains("newer app") && m["to"] == "cara"), "{chat}");
+    // Trying again does not say it again: an old app cannot fill the DJ's suggestions.
     assert_eq!(old(reqwest::Method::PUT, &format!("/party/accept/{id}")).send().await.unwrap().status(), 426);
     let chat = old(reqwest::Method::GET, "/chat").send().await.unwrap().json::<Value>().await.unwrap();
-    assert_eq!(chat.as_array().unwrap().iter().filter(|m| m["body"].as_str().unwrap_or("").contains("newer SoundEra")).count(), 1, "{chat}");
+    assert_eq!(chat.as_array().unwrap().iter().filter(|m| m["body"].as_str().unwrap_or("").contains("newer app")).count(), 1, "{chat}");
     // One user holds a few waiting requests at most; one past that is answered at once.
     let rev = new(reqwest::Method::GET, "/party/sync", &b).send().await.unwrap().json::<Value>().await.unwrap()["revision"].as_u64().unwrap();
     let path = format!("/party/sync?after={rev}&wait=3");
@@ -1075,28 +1041,6 @@ impl Service {
     }
 }
 
-#[tokio::test]
-async fn a_whisper_cannot_be_quoted_in_the_room() {
-    let s = start().await;
-    let (a, b, c) = (s.login("alice").await, s.login("bob").await, s.login("cara").await);
-    let id = s.post_json(&b, "/chat", json!({"body": "secret: alice only", "to": "alice"})).await.json::<Value>().await.unwrap()["id"].as_i64().unwrap();
-    // Either of its two people would put its words in front of everyone by answering it.
-    assert_eq!(s.post_json(&a, "/chat", json!({"body": "ok", "reply_to": id})).await.status(), 400);
-    assert_eq!(s.post_json(&b, "/chat", json!({"body": "and?", "reply_to": id})).await.status(), 400);
-    assert!(s.messages(&c).await.is_empty());
-}
-
-#[test]
-fn a_quote_of_a_whisper_stored_by_an_older_version_shows_nothing() {
-    let conn = db::open_in_memory().unwrap();
-    let now = activity_server::now_ms();
-    let whisper = db::add_message(&conn, "bob", "secret: alice only", None, Some("alice"), None, now, u64::MAX).unwrap();
-    db::add_message(&conn, "alice", "ok", Some(whisper), None, None, now, u64::MAX).unwrap();
-    let seen = db::messages_for(&conn, "cara", 0, 50).unwrap();
-    let reply = seen[0].reply.as_ref().unwrap();
-    assert_eq!((reply.from.as_deref(), reply.body.as_deref()), (None, None));
-}
-
 impl Service {
     async fn put_to(&self, session: &str, path: &str) -> u16 {
         self.call(reqwest::Method::PUT, path, session, None).await.status().as_u16()
@@ -1105,27 +1049,6 @@ impl Service {
     async fn get_json(&self, session: &str, path: &str) -> Value {
         self.call(reqwest::Method::GET, path, session, None).await.json().await.unwrap()
     }
-
-    async fn say(&self, session: &str, body: &str, reply_to: Option<i64>) -> i64 {
-        let r = self.post_json(session, "/chat", json!({"body": body, "reply_to": reply_to})).await;
-        assert_eq!(r.status(), 200, "{body}");
-        r.json::<Value>().await.unwrap()["id"].as_i64().unwrap()
-    }
-}
-
-#[tokio::test]
-async fn a_blocked_person_no_longer_reads_the_blockers_chat_or_reacts_to_it() {
-    let s = start().await;
-    let (a, b) = (s.login("alice").await, s.login("bob").await);
-    let before = s.say(&a, "before the block", None).await;
-    assert_eq!(s.put_to(&a, "/blocks/bob").await, 204);
-    let mut ws_b = s.socket(&b).await;
-    s.say(&a, "after the block", None).await;
-    assert!(s.messages(&b).await.is_empty(), "blocking works both ways");
-    nothing_more(&mut ws_b).await;
-    // Nor can bob quote or decorate what he cannot see.
-    assert_eq!(s.post_json(&b, "/chat", json!({"body": "quoting", "reply_to": before})).await.status(), 400);
-    assert_eq!(s.call(reqwest::Method::PUT, &format!("/chat/{before}/reactions"), &b, Some(json!({"emoji": "🎉"}))).await.status(), 404);
 }
 
 #[tokio::test]
@@ -1156,21 +1079,6 @@ fn a_follow_left_over_between_a_blocked_pair_is_not_shown() {
     db::follow(&conn, "bob", "alice", 1).unwrap(); // made by an older version, after the block
     assert!(db::followers(&conn, "alice").unwrap().is_empty());
     assert!(db::following(&conn, "bob").unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn a_quote_never_shows_a_blocked_persons_words() {
-    let s = start().await;
-    let (a, b, c) = (s.login("alice").await, s.login("bob").await, s.login("cara").await);
-    assert_eq!(s.put_to(&a, "/blocks/bob").await, 204);
-    let mut ws_a = s.socket(&a).await;
-    let rude = s.say(&b, "something rude", None).await;
-    s.say(&c, "answering bob", Some(rude)).await;
-    let live = next_event(&mut ws_a).await;
-    assert_eq!(live["message"]["reply"], json!({"id": rude, "from": null, "body": null}), "{live}");
-    let listed = s.messages(&a).await;
-    assert_eq!(listed[0]["reply"], json!({"id": rude, "from": null, "body": null}));
-    assert_eq!(s.messages(&c).await[1]["reply"]["body"], "something rude", "cara blocked nobody");
 }
 
 #[tokio::test]
@@ -1357,8 +1265,7 @@ async fn an_odd_tag_is_cleaned_instead_of_refusing_the_whole_call() {
     assert_eq!(shown["summary"]["top_genres"][0]["name"].as_str().unwrap().len(), 120);
     let suggestion = json!({"body": "Song\tname\u{7}", "song_id": "s1", "to": "bob"});
     assert_eq!(s.post_json(&a, "/chat", suggestion).await.status(), 200);
-    assert_eq!(s.messages(&b).await[0]["body"], "Song name");
-    assert_eq!(s.post_json(&a, "/chat", json!({"body": "typed\tby hand", "to": "bob"})).await.status(), 400, "what a person types is still checked");
+    assert_eq!(s.suggestions(&b).await[0]["body"], "Song name");
 }
 
 #[tokio::test]
@@ -1440,8 +1347,8 @@ async fn another_spelling_of_a_name_does_not_get_past_a_block() {
     let other = answer["session"].as_str().unwrap();
     assert!(s.presence(other).await.is_empty(), "the block holds");
     assert_eq!(s.get_json(other, "/me").await["user"], "bob");
-    s.post_json(other, "/chat", json!({"body": "found you", "to": "alice"})).await;
-    assert!(s.messages(&a).await.is_empty());
+    s.post_json(other, "/chat", json!({"body": "found you", "to": "alice", "song_id": "s1"})).await;
+    assert!(s.suggestions(&a).await.is_empty());
 }
 
 #[tokio::test]
@@ -1466,7 +1373,7 @@ async fn blocks_and_follows_reach_a_person_however_the_name_is_typed() {
 
 #[tokio::test]
 async fn an_app_is_shown_its_own_name_as_it_was_typed() {
-    // Both apps find themselves in a party or the chat by comparing with the name typed into them.
+    // Both apps find themselves in a party or in suggestions by comparing with the name typed into them.
     let s = start().await;
     let (a, _b) = (s.login("alice").await, s.login("bob").await);
     let b = s.login_as("Bob").await["session"].as_str().unwrap().to_string();
@@ -1484,12 +1391,12 @@ async fn an_app_is_shown_its_own_name_as_it_was_typed() {
     let followed = s.get_json(&a, "/party/sync?after=0&wait=0").await;
     assert_eq!((followed["sync"]["dj"].as_str(), followed["sync"]["permissions"]["people"]["alice"].as_str()), (Some("bob"), Some("add")));
 
-    let mine = s.post_json(&b, "/chat", json!({"body": "Bob here, bob"})).await.json::<Value>().await.unwrap();
+    let mine = s.post_json(&b, "/chat", json!({"body": "Bob here, bob", "to": "alice", "song_id": "s1"})).await.json::<Value>().await.unwrap();
     assert_eq!((mine["from"].as_str(), mine["body"].as_str()), (Some("Bob"), Some("Bob here, bob")), "only names change, never what was written");
-    s.post_json(&a, "/chat", json!({"body": "hi", "to": "bob", "reply_to": Value::Null})).await;
-    let listed = s.messages(&b).await;
+    s.post_json(&a, "/chat", json!({"body": "hi", "to": "bob", "song_id": "s1"})).await;
+    let listed = s.suggestions(&b).await;
     assert_eq!((listed[0]["from"].as_str(), listed[1]["to"].as_str()), (Some("Bob"), Some("Bob")));
-    assert_eq!(s.messages(&a).await[0]["from"], "bob");
+    assert_eq!(s.suggestions(&a).await[0]["from"], "bob");
 
     let profile = json!({"plays": 1, "liked": 0, "playlists": 0});
     assert_eq!(s.call(reqwest::Method::PUT, "/profile", &b, Some(profile)).await.status(), 204);
@@ -1536,8 +1443,8 @@ fn merging_two_spellings_keeps_the_older_rows_and_loses_nothing() {
     db::follow(&conn, "BOB", "bob", 4).unwrap();
     db::block(&conn, "cara", "BOB").unwrap();
     db::block(&conn, "BOB", "alice").unwrap();
-    db::add_message(&conn, "BOB", "from the second one", None, None, None, 10, u64::MAX).unwrap();
-    db::add_message(&conn, "cara", "to the second one", None, Some("BOB"), None, 11, u64::MAX).unwrap();
+    db::add_suggestion(&conn, "BOB", "dave", "from the second one", Some("s1"), 10, u64::MAX).unwrap();
+    db::add_suggestion(&conn, "cara", "BOB", "to the second one", Some("s2"), 11, u64::MAX).unwrap();
     db::put_avatar(&conn, "bob", b"older", 1).unwrap();
     db::put_avatar(&conn, "BOB", b"newer", 2).unwrap();
     db::put_profile(&conn, "BOB", "{}", 3).unwrap();
@@ -1551,8 +1458,8 @@ fn merging_two_spellings_keeps_the_older_rows_and_loses_nothing() {
     assert!(db::is_blocked(&conn, "cara", "bob").unwrap() && db::is_blocked(&conn, "bob", "alice").unwrap());
     assert_eq!(db::get_avatar(&conn, "bob").unwrap().unwrap().0, b"older");
     assert_eq!(db::get_profile(&conn, "bob").unwrap().unwrap().0, "{}");
-    let seen = db::messages_for(&conn, "bob", 0, 50).unwrap();
-    assert_eq!(seen.iter().map(|m| m.from.as_str()).collect::<Vec<_>>(), ["bob"], "cara's whisper is hidden by her block");
+    let seen = db::suggestions_for(&conn, "bob", 0, 50).unwrap();
+    assert_eq!(seen.iter().map(|m| m.from.as_str()).collect::<Vec<_>>(), ["bob"], "cara's suggestion is hidden by her block");
     assert_eq!(conn.query_row("SELECT COUNT(*) FROM messages WHERE from_user = 'BOB' OR to_user = 'BOB'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     // The newer picture is not thrown away, only out of use.
     assert_eq!(db::get_avatar(&conn, "BOB").unwrap().unwrap().0, b"newer");
@@ -1608,9 +1515,9 @@ async fn a_name_typed_by_hand_finds_the_person_in_every_call() {
     assert_eq!(s.put_to(&b, &format!("/party/accept/{id}")).await, 200);
     assert_eq!(s.put_to(&a, "/party/leader/Bob").await, 200);
     assert_eq!(s.call(reqwest::Method::DELETE, "/party/members/ALICE", &b, None).await.status(), 200);
-    let whisper = s.post_json(&a, "/chat", json!({"body": "psst", "to": "Bob"})).await.json::<Value>().await.unwrap();
-    assert_eq!(whisper["to"], "bob");
-    assert_eq!(s.messages(&b).await.len(), 1);
+    let suggested = s.post_json(&a, "/chat", json!({"body": "One", "to": "Bob", "song_id": "s1"})).await.json::<Value>().await.unwrap();
+    assert_eq!(suggested["to"], "bob");
+    assert_eq!(s.suggestions(&b).await.len(), 1);
     s.put_presence(&b, Service::song("Two")).await;
     let song = s.presence(&a).await[0]["song_id"].clone();
     assert_eq!(s.post_json(&a, "/reactions", json!({"to": "BOB", "song_id": song, "kind": "fire"})).await.status(), 204);

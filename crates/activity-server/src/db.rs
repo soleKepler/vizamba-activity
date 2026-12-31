@@ -35,6 +35,7 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             created_at INTEGER NOT NULL,
             UNIQUE (from_user, to_user, song_id, kind)
         );
+        -- Suggestions (the name is from when there was a chat).
         CREATE TABLE IF NOT EXISTS messages (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             from_user TEXT NOT NULL,
@@ -45,12 +46,6 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             blocker TEXT NOT NULL,
             blocked TEXT NOT NULL,
             PRIMARY KEY (blocker, blocked)
-        );
-        CREATE TABLE IF NOT EXISTS message_reactions (
-            message_id INTEGER NOT NULL,
-            user TEXT NOT NULL,
-            emoji TEXT NOT NULL,
-            PRIMARY KEY (message_id, user, emoji)
         );
         CREATE TABLE IF NOT EXISTS avatars (
             user TEXT PRIMARY KEY,
@@ -86,11 +81,6 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if !has_share_mixes {
         conn.execute("ALTER TABLE users ADD COLUMN share_mixes INTEGER NOT NULL DEFAULT 0", [])?;
     }
-    // Databases made before chat replies existed get the column (the table is the same otherwise).
-    let has_reply: bool = conn.prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'reply_to'")?.exists([])?;
-    if !has_reply {
-        conn.execute("ALTER TABLE messages ADD COLUMN reply_to INTEGER", [])?;
-    }
     let has_to: bool = conn.prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'to_user'")?.exists([])?;
     if !has_to {
         conn.execute("ALTER TABLE messages ADD COLUMN to_user TEXT", [])?;
@@ -99,6 +89,8 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if !has_song {
         conn.execute("ALTER TABLE messages ADD COLUMN song_id TEXT", [])?;
     }
+    // Up to 0.7.0 there was a chat: what people wrote in it is not kept.
+    conn.execute_batch("DROP TABLE IF EXISTS message_reactions; DELETE FROM messages WHERE song_id IS NULL OR to_user IS NULL;")?;
     Ok(())
 }
 
@@ -140,7 +132,7 @@ pub fn adopt_blocks(conn: &Connection, name: &str) -> rusqlite::Result<()> {
 }
 
 /// Everything that names a user in a row of its own list: two identical rows mean the same, so one may go.
-const RELATIONS: [(&str, &str); 7] = [("follows", "follower"), ("follows", "followee"), ("blocks", "blocker"), ("blocks", "blocked"), ("reactions", "from_user"), ("reactions", "to_user"), ("message_reactions", "user")];
+const RELATIONS: [(&str, &str); 6] = [("follows", "follower"), ("follows", "followee"), ("blocks", "blocker"), ("blocks", "blocked"), ("reactions", "from_user"), ("reactions", "to_user")];
 /// What a user has one of (or one a day): when both names have it, the kept name's stays in use.
 const OWNED: [&str; 5] = ["avatars", "profiles", "listening", "day_lists", "mix_playlists"];
 
@@ -184,7 +176,6 @@ pub fn remove_user(conn: &Connection, name: &str) -> rusqlite::Result<Option<Vec
     for (table, column) in RELATIONS.into_iter().chain(ALSO_NAMED).chain(OWNED.map(|t| (t, "user"))) {
         remove_nobodys(&tx, table, column, name)?;
     }
-    tx.execute("DELETE FROM message_reactions WHERE message_id NOT IN (SELECT id FROM messages)", [])?;
     let others = spellings(&tx, name)?;
     tx.commit()?;
     Ok(Some(others))
@@ -344,116 +335,33 @@ pub fn reactions_for(conn: &Connection, user: &str, since_ms: u64, limit: u32) -
     rows.collect()
 }
 
-// ---- chat ----
+// ---- suggestions ----
 
-/// Remove the messages older than `keep_ms` and the reactions that belonged to them.
-pub fn prune_messages(conn: &Connection, now_ms: u64, keep_ms: u64) -> rusqlite::Result<()> {
+/// Remove the suggestions older than `keep_ms`.
+pub fn prune_suggestions(conn: &Connection, now_ms: u64, keep_ms: u64) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM messages WHERE created_at < ?1", params![now_ms.saturating_sub(keep_ms) as i64])?;
-    conn.execute("DELETE FROM message_reactions WHERE message_id NOT IN (SELECT id FROM messages)", [])?;
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn add_message(conn: &Connection, from: &str, body: &str, reply_to: Option<i64>, to: Option<&str>, song_id: Option<&str>, now_ms: u64, keep_ms: u64) -> rusqlite::Result<i64> {
-    prune_messages(conn, now_ms, keep_ms)?;
-    conn.execute("INSERT INTO messages (from_user, body, reply_to, to_user, song_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![from, body, reply_to, to, song_id, now_ms as i64])?;
+/// Keep a suggestion from `from` to `to` and return its id. `song_id` is `None` only for the notice about a newer app.
+pub fn add_suggestion(conn: &Connection, from: &str, to: &str, body: &str, song_id: Option<&str>, now_ms: u64, keep_ms: u64) -> rusqlite::Result<i64> {
+    prune_suggestions(conn, now_ms, keep_ms)?;
+    conn.execute("INSERT INTO messages (from_user, to_user, body, song_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5)", params![from, to, body, song_id, now_ms as i64])?;
     Ok(conn.last_insert_rowid())
 }
 
-fn preview(body: &str) -> String {
-    body.chars().take(activity_core::social::REPLY_PREVIEW_CHARS).collect()
-}
-
-/// A short look at message `id` for a reply: who wrote it and its first words; both `None` when it is gone. A whisper
-/// is never quoted (the reply is read by people the whisper was not for), nor is a person `viewer` has a block with.
-pub fn reply_ref(conn: &Connection, id: i64, viewer: &str) -> rusqlite::Result<activity_core::ReplyRef> {
-    let found = conn.query_row(&format!("SELECT from_user, body FROM messages WHERE id = ?2 AND to_user IS NULL AND from_user NOT IN ({HIDDEN})"), params![viewer, id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)));
-    match found {
-        Ok((from, body)) => Ok(activity_core::ReplyRef { id, from: Some(from), body: Some(preview(&body)) }),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(activity_core::ReplyRef { id, from: None, body: None }),
-        Err(e) => Err(e),
-    }
-}
-
-/// Can `viewer` see message `id`? A whisper only its two people can, and nobody can see a message of someone they
-/// have a block with; a missing message counts as not visible.
-pub fn message_visible_to(conn: &Connection, id: i64, viewer: &str) -> rusqlite::Result<bool> {
-    match conn.query_row("SELECT from_user, to_user FROM messages WHERE id = ?1", params![id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))) {
-        Ok((from, to)) => Ok(to.is_none_or(|t| t == viewer || from == viewer) && !either_blocked(conn, viewer, &from)?),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
-/// Is message `id` a whisper (for two people only)?
-pub fn is_whisper(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
-    conn.prepare("SELECT 1 FROM messages WHERE id = ?1 AND to_user IS NOT NULL")?.exists(params![id])
-}
-
-pub fn message_exists(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
-    conn.query_row("SELECT 1 FROM messages WHERE id = ?1", params![id], |_| Ok(())).map(|_| true).or_else(|e| match e {
-        rusqlite::Error::QueryReturnedNoRows => Ok(false),
-        e => Err(e),
-    })
-}
-
-/// The newest `limit` messages after id `after`, oldest first, leaving out people `viewer` has a block with.
-pub fn messages_for(conn: &Connection, viewer: &str, after: i64, limit: u32) -> rusqlite::Result<Vec<activity_core::ChatMessage>> {
+/// The newest `limit` suggestions to or from `viewer` after id `after`, oldest first, leaving out people `viewer` has a
+/// block with.
+pub fn suggestions_for(conn: &Connection, viewer: &str, after: i64, limit: u32) -> rusqlite::Result<Vec<activity_core::Suggestion>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT id, from_user, body, created_at, reply_to, to_user, song_id FROM (
-            SELECT id, from_user, body, created_at, reply_to, to_user, song_id FROM messages
-            WHERE id > ?2 AND from_user NOT IN ({HIDDEN})
-              AND (to_user IS NULL OR to_user = ?1 OR from_user = ?1)
+        "SELECT id, from_user, body, created_at, to_user, song_id FROM (
+            SELECT id, from_user, body, created_at, to_user, song_id FROM messages
+            WHERE id > ?2 AND from_user NOT IN ({HIDDEN}) AND (to_user = ?1 OR (from_user = ?1 AND to_user IS NOT NULL))
             ORDER BY id DESC LIMIT ?3
          ) ORDER BY id",
     ))?;
-    let rows: Vec<(activity_core::ChatMessage, Option<i64>)> = stmt
-        .query_map(params![viewer, after, limit], |r| Ok((activity_core::ChatMessage { id: r.get(0)?, from: r.get(1)?, body: r.get(2)?, created_at_ms: r.get::<_, i64>(3)? as u64, reply: None, to: r.get(5)?, song_id: r.get(6)?, reactions: Vec::new() }, r.get::<_, Option<i64>>(4)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    rows.into_iter()
-        .map(|(mut m, reply_to)| {
-            if let Some(id) = reply_to {
-                m.reply = Some(reply_ref(conn, id, viewer)?);
-            }
-            m.reactions = message_reactions(conn, m.id, viewer)?;
-            Ok(m)
-        })
-        .collect()
-}
-
-/// Delete a message, but only if `user` wrote it. Returns whether one was deleted.
-pub fn delete_own_message(conn: &Connection, user: &str, id: i64) -> rusqlite::Result<bool> {
-    let gone = conn.execute("DELETE FROM messages WHERE id = ?1 AND from_user = ?2", params![id, user])? > 0;
-    if gone {
-        conn.execute("DELETE FROM message_reactions WHERE message_id = ?1", params![id])?;
-    }
-    Ok(gone)
-}
-
-/// The emoji on message `id` as `viewer` sees them (people the viewer has a block with do not count).
-pub fn message_reactions(conn: &Connection, id: i64, viewer: &str) -> rusqlite::Result<Vec<activity_core::social::MessageReaction>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT emoji, COUNT(*), MAX(user = ?1) FROM message_reactions
-         WHERE message_id = ?2 AND user NOT IN ({HIDDEN})
-         GROUP BY emoji ORDER BY MIN(rowid)",
-    ))?;
-    let rows = stmt.query_map(params![viewer, id], |r| Ok(activity_core::social::MessageReaction { emoji: r.get(0)?, count: r.get::<_, i64>(1)? as u32, mine: r.get::<_, i64>(2)? != 0 }))?;
+    let rows = stmt.query_map(params![viewer, after, limit], |r| Ok(activity_core::Suggestion { id: r.get(0)?, from: r.get(1)?, body: r.get(2)?, created_at_ms: r.get::<_, i64>(3)? as u64, to: r.get(4)?, song_id: r.get(5)? }))?;
     rows.collect()
-}
-
-/// Put `emoji` on a message, or take it off again when `user` already did. `None` when the message already carries
-/// too many different emoji. Returns whether it is on now.
-pub fn toggle_message_reaction(conn: &Connection, id: i64, user: &str, emoji: &str) -> rusqlite::Result<Option<bool>> {
-    if conn.execute("DELETE FROM message_reactions WHERE message_id = ?1 AND user = ?2 AND emoji = ?3", params![id, user, emoji])? > 0 {
-        return Ok(Some(false));
-    }
-    let kinds: i64 = conn.query_row("SELECT COUNT(DISTINCT emoji) FROM message_reactions WHERE message_id = ?1", params![id], |r| r.get(0))?;
-    let known: bool = conn.prepare("SELECT 1 FROM message_reactions WHERE message_id = ?1 AND emoji = ?2")?.exists(params![id, emoji])?;
-    if !known && kinds as usize >= activity_core::social::MAX_MESSAGE_EMOJI {
-        return Ok(None);
-    }
-    conn.execute("INSERT INTO message_reactions (message_id, user, emoji) VALUES (?1, ?2, ?3)", params![id, user, emoji])?;
-    Ok(Some(true))
 }
 
 // ---- profiles ----
