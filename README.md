@@ -1,20 +1,23 @@
-# SoundEra Activity
+# Vizamba Activity
+
+> Until 31 December 2026 this was SoundEra Activity. The program, its Docker image and its system service are still
+> called `soundera-activity`, so an installed copy keeps working and updating as it is.
 
 **Live presence, follows, reactions, chat and "listen together" for people who share a Navidrome server.**
 
-SoundEra Activity is a small, self-hosted service that runs *next to* your [Navidrome](https://www.navidrome.org/)
+Vizamba Activity is a small, self-hosted service that runs *next to* your [Navidrome](https://www.navidrome.org/)
 (or any OpenSubsonic) server. Navidrome can only say "this person is playing this song". Activity adds what a music
 server does not carry: a live "now playing" for everyone, people you follow, reactions to what someone plays, a chat
 room, blocking, and joining someone's listening. Your library stays in Navidrome; nobody has to move anything.
 
-The [SoundEra](https://github.com/ennuiLife/SoundEra) desktop player talks to it. Anyone can write another
+The [Vizamba](https://github.com/soleKepler/vizamba) desktop player talks to it. Anyone can write another
 client: the protocol is plain JSON over HTTPS plus one WebSocket (see the [API](#api)).
 
 It is free software ([AGPL-3.0](LICENSE)). It has no accounts of its own: **people sign in with the Navidrome login
 they already have**, and the service never stores a password.
 
 ```
-SoundEra  ──HTTPS──►  your reverse proxy  ──►  SoundEra Activity  ──►  Navidrome
+Vizamba  ──HTTPS──►  your reverse proxy  ──►  Vizamba Activity  ──►  Navidrome
  (many people)         (Caddy / nginx)           (this program)        (your music)
 ```
 
@@ -23,7 +26,7 @@ SoundEra  ──HTTPS──►  your reverse proxy  ──►  SoundEra Activity
 - [What you get](#what-you-get) · [How logging in works](#how-logging-in-works)
 - [Install](#install): [binary](#option-a-the-ready-made-program) · [Docker](#option-b-docker) · [from source](#option-c-build-it-yourself)
 - [Run it as a service](#run-it-as-a-service) · [HTTPS](#put-https-in-front-of-it) · [Configuration](#configuration)
-- [Connect SoundEra](#connect-soundera) · [Using it](#using-it)
+- [Connect Vizamba](#connect-vizamba) · [Using it](#using-it)
 - [Privacy and security](#privacy-and-security) · [Updates](#updates) · [Backups](#backups) · [Troubleshooting](#troubleshooting)
 - [API](#api) · [Developing](#developing) · [Licence](#licence)
 
@@ -39,14 +42,14 @@ SoundEra  ──HTTPS──►  your reverse proxy  ──►  SoundEra Activity
 | **Profiles** | Each person can share a small summary (plays, liked songs and playlists counts, top five artists and genres) so others can open their profile. Nothing else about the library is sent. Switching sharing off removes it. |
 | **Blocking** | Block someone: you stop seeing their presence, reactions and chat, they stop seeing yours, follows end, and listening along ends. They are not told. |
 | **Listen together** | Join someone who is playing: you get their song and position to start in step, they are told you joined, and you are let go when they stop. |
-| **Your devices** | Move the music between your own computer and phone: "play this there" or "play it here". Only your own account sees them (service 0.4.0 and SoundEra to match). |
-| **Mixes** | Off until a person switches it on. Their SoundEra sends what they listen to, and gets back songs the others like, for a daily playlist it makes itself (service 0.7.0). |
+| **Your devices** | Move the music between your own computer and phone: "play this there" or "play it here". Only your own account sees them (service 0.4.0 and Vizamba to match). |
+| **Mixes** | Off until a person switches it on. Their Vizamba sends what they listen to, and gets back songs the others like, for a daily playlist it makes itself (service 0.7.0). |
 
 What it does **not** do: stream or store music, scan libraries, or show a web page. It is only the social layer.
 
 ## How logging in works
 
-There is no separate sign-up. When SoundEra starts, it sends the service your user name and the same one-time
+There is no separate sign-up. When Vizamba starts, it sends the service your user name and the same one-time
 *token and salt* it already uses to talk to Navidrome (never the password). The service replays them **once** to your
 Navidrome's `ping` call. If Navidrome says yes, the service issues its own short-lived session token (12 hours) and
 forgets the login. Because Navidrome is the one deciding, only people with a Navidrome account can use your service,
@@ -58,14 +61,14 @@ You need a Linux machine that can reach your Navidrome (often the same one). Pic
 
 ### Option A: the ready-made program
 
-Each [release](https://github.com/ennuiLife/SoundEra-Activity/releases) has a static Linux x86_64 program (it runs on
+Each [release](https://github.com/soleKepler/vizamba-activity/releases) has a static Linux x86_64 program (it runs on
 any distribution) and a `SHA256SUMS` file.
 
 ```bash
 # The newest version: /releases/latest redirects to the newest tag, so this never has to be edited (no API call, no rate limit).
-VERSION="$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/ennuiLife/SoundEra-Activity/releases/latest | sed 's#.*/##')"
+VERSION="$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/soleKepler/vizamba-activity/releases/latest | sed 's#.*/##')"
 echo "$VERSION"   # for example v0.3.0. To install a particular version instead: VERSION=v0.3.0
-BASE=https://github.com/ennuiLife/SoundEra-Activity/releases/download/$VERSION
+BASE=https://github.com/soleKepler/vizamba-activity/releases/download/$VERSION
 curl -LO $BASE/soundera-activity-$VERSION-linux-x86_64.tar.gz
 curl -LO $BASE/soundera-activity-$VERSION-linux-x86_64.tar.gz.minisig
 curl -LO $BASE/SHA256SUMS
@@ -98,8 +101,8 @@ Linux distribution, no shell), so there are no system packages in it to keep pat
 You need [Rust](https://rustup.rs/) (stable).
 
 ```bash
-git clone https://github.com/ennuiLife/SoundEra-Activity.git
-cd SoundEra-Activity
+git clone https://github.com/soleKepler/vizamba-activity.git
+cd vizamba-activity
 cargo build --release -p activity-server
 sudo install -m 755 target/release/soundera-activity /usr/local/bin/
 ```
@@ -124,7 +127,7 @@ of the system closed off. Logs: `journalctl -u soundera-activity -f`. The first 
 ## Put HTTPS in front of it
 
 The service listens on `127.0.0.1:4540` and speaks plain HTTP, so that it is never exposed by accident. **Put a reverse
-proxy with HTTPS in front of it**: SoundEra refuses a plain `http://` address for anything outside your own network,
+proxy with HTTPS in front of it**: Vizamba refuses a plain `http://` address for anything outside your own network,
 because the login token would travel unprotected.
 
 You need a domain name pointing at your server (say `activity.example.com`) and ports 80 and 443 open. Do **not** open
@@ -158,15 +161,15 @@ Everything is set with environment variables.
 Command line: `soundera-activity --version`, `--help`, `--health` (asks the running service whether it is well; exit
 code 0 or 1; used by the Docker health check), `--check-update` and `--verify FILE SIGNATURE` (see [Updates](#updates)).
 
-## Connect SoundEra
+## Connect Vizamba
 
-1. Install SoundEra and connect to your Navidrome as usual.
+1. Install Vizamba and connect to your Navidrome as usual.
 2. Open **Settings > Online > Activity service**, type the address (for example `https://activity.example.com`) and
    press **APPLY**. The line under the field says *Connected to the activity service.* when it works, or why it does
    not.
 3. Everyone who should see each other does the same with the same address.
 
-Leave the field empty to go back to SoundEra's normal behaviour, which uses only the server.
+Leave the field empty to go back to Vizamba's normal behaviour, which uses only the server.
 
 ## Using it
 
@@ -175,7 +178,7 @@ Leave the field empty to go back to SoundEra's normal behaviour, which uses only
 - **Follow people.** The person icon on a row follows (or stops following). Press **FOLLOWING** in the widget header to
   show only the people you follow.
 - **React.** The thumbs-up icon on a row opens four reactions: like, fire, sad, laugh. The person gets a notice the
-  next time their SoundEra looks (within about 15 seconds).
+  next time their Vizamba looks (within about 15 seconds).
 - **Chat.** Add the **Chat** widget (Edit Mode > New widget). Type and press Enter. Right-click a message to block its
   writer, or to delete your own.
 - **Block.** Right-click a person's row or chat message > **Block**. Settings > Online lists the people you blocked
@@ -213,7 +216,7 @@ share a server and trust each other, such as family and friends.
 
 ## Updates
 
-SoundEra Activity never replaces itself: that is left to you, systemd and Docker, because a network service that
+Vizamba Activity never replaces itself: that is left to you, systemd and Docker, because a network service that
 overwrites its own program from the internet would undo the protection the service file and the container give it. What
 it does for you:
 
@@ -246,8 +249,8 @@ it does for you:
   the program and `systemctl restart soundera-activity`. If you have minisign: `minisign -Vm FILE -P <key above>`.
 
 Updating is safe at any time: the database upgrades itself, a restart only clears who is playing right now (everyone's
-SoundEra sends it again within 15 seconds and signs in again by itself), and the protocol is versioned under
-`/activity/v1`, so a SoundEra and a service that are one version apart keep working while people update at different
+Vizamba sends it again within 15 seconds and signs in again by itself), and the protocol is versioned under
+`/activity/v1`, so a Vizamba and a service that are one version apart keep working while people update at different
 times.
 
 ## Backups
@@ -261,11 +264,11 @@ times.
 
 | Symptom | Likely cause |
 |---|---|
-| SoundEra says *The activity service could not be used: the activity service could not be reached* | Wrong address, the proxy is down, or port 443 is closed. Try `curl https://your-address/activity/v1/health`. |
+| Vizamba says *The activity service could not be used: the activity service could not be reached* | Wrong address, the proxy is down, or port 443 is closed. Try `curl https://your-address/activity/v1/health`. |
 | ...*did not accept the login* | Navidrome refused it: wrong `NAVIDROME_URL` in the service (check it from the same machine with `curl`), or the user does not exist. Five wrong tries lock that user and address for a minute. |
 | ...*the music server could not be reached* (HTTP 502 in the log) | The service cannot reach Navidrome at `NAVIDROME_URL`. Inside Docker, `127.0.0.1` is the container itself: use the container name or the host address. |
-| SoundEra says *Use https for the activity service unless it is on your own network* | You typed an `http://` address that is not on your own network. Set up HTTPS (above). |
-| Nobody shows up in Online activity | Only people who are playing a song from the server show, and only if they switched sharing on and their SoundEra has the service address set. |
+| Vizamba says *Use https for the activity service unless it is on your own network* | You typed an `http://` address that is not on your own network. Set up HTTPS (above). |
+| Nobody shows up in Online activity | Only people who are playing a song from the server show, and only if they switched sharing on and their Vizamba has the service address set. |
 | Chat or follows disappeared after a restart | The data folder was not kept (Docker without a volume). Presence is memory-only by design; follows, blocks and chat are on disk. |
 | WebSocket drops behind nginx | Use the `Upgrade` headers in `deploy/nginx.conf`. |
 
@@ -288,7 +291,7 @@ are `{"error": "..."}` with a fitting status code.
 | `PUT/DELETE /blocks/{user}`, `GET /blocks` | Block, unblock, list. |
 | `PUT /listen/{host}`, `DELETE /listen`, `GET /listen` | Listen along with someone playing now (returns their presence); leave; who you follow along and who follows along with you. |
 | `GET /party`, `PUT /party/invite/{user}`, `PUT /party/accept/{id}`, `DELETE /party/invites/{id}`, `DELETE /party`, `PUT /party/leader/{user}`, `DELETE /party/members/{user}` | Parties of up to five with one leader, the DJ: your party and invitations; invite someone you follow (any member may); accept or decline; leave (the longest member becomes DJ); only the DJ passes the lead or removes a member. Invitations run out after two minutes; blocking someone in your party sends them away. |
-| `GET /party/sync?after=&wait=`, `PUT /party/sync`, `GET /time` | Since 0.6.0. The DJ writes the party's shared state (any JSON object up to 12 KB; the service sets `revision` and `dj`); members ask with the revision they have and the answer comes as soon as the party changes (or after `wait` seconds, at most 25): `{revision, party, sync}`. A DJ who wrote the state and then nothing for 20 s is replaced by the next member. Apps say which party protocol they speak in `X-SoundEra-Party` (2); an app that says nothing cannot join a party that has a shared state (426) and gets a whisper from the DJ saying to update. `GET /time` (no login) gives `{now_ms}` for the apps to measure their clocks against. |
+| `GET /party/sync?after=&wait=`, `PUT /party/sync`, `GET /time` | Since 0.6.0. The DJ writes the party's shared state (any JSON object up to 12 KB; the service sets `revision` and `dj`); members ask with the revision they have and the answer comes as soon as the party changes (or after `wait` seconds, at most 25): `{revision, party, sync}`. A DJ who wrote the state and then nothing for 20 s is replaced by the next member. Apps say which party protocol they speak in `X-Vizamba-Party` (2); an app that says nothing cannot join a party that has a shared state (426) and gets a whisper from the DJ saying to update. `GET /time` (no login) gives `{now_ms}` for the apps to measure their clocks against. |
 | `PUT /pair/{id}` (sealed bytes as the body), `GET /pair/{id}` | **Signing a device in from another one.** No login (the device that wants the login has none yet). `id` is 22 characters of base64url that the device that wants the login made up (128 random bits). The other device seals its login with a key it got from the first one's code and puts it here (204; 400 for a bad id or a size over 2 KB; 409 if one is already waiting; 429 after 20 a minute from one address; 503 with 256 waiting); the first device asks until it is there (404 until then) and gets it once. Sealed bytes only: the service cannot read them, keeps them five minutes, in memory. |
 | `GET /devices`, `PUT/DELETE /devices/{id}` `{name, kind: "computer"\|"phone", now?}` | **Your own devices** (of the signed-in user only). A device tells about itself and is listed while it was heard of in the last 40 s; at most 10. |
 | `GET /devices/{id}/inbox?wait=25`, `POST /devices/{id}/inbox` | Wait for what is left for a device (`{command}` or null; 404 until the device told about itself), or leave a command: `{kind: "play", from, songs[], index, position_ms, playing}` (at most 200 songs) or `{kind: "pull", from}`. The answer waits (at most 6 s) until the device has the command: 404 if it is not online, receives nothing or a newer command takes its place. It is handed over once; a newer waiting request for a device ends the older one. |
@@ -330,8 +333,8 @@ Contributions are welcome under the same licence.
 
 ## Licence
 
-Copyright (C) 2026 ennuiLife. SoundEra Activity is free software: you can use, host, study, change and share it under
+Copyright (C) 2026 ennuiLife. Vizamba Activity is free software: you can use, host, study, change and share it under
 the terms of the [GNU Affero General Public License](LICENSE), version 3 or (at your option) any later version. If you
 run a modified version as a service for other people, the AGPL asks you to offer them its source too.
 
-It is a separate program from the SoundEra player, which talks to it over HTTP.
+It is a separate program from the Vizamba player, which talks to it over HTTP.

@@ -50,7 +50,7 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "$GITHUB_REF_NAME" --title "SoundEra Activity $GITHUB_REF_NAME" --generate-notes soundera-activity-*.tar.gz soundera-activity-*.tar.gz.minisig SHA256SUMS SHA256SUMS.minisig
+        run: gh release create "$GITHUB_REF_NAME" --title "Vizamba Activity $GITHUB_REF_NAME" --generate-notes soundera-activity-*.tar.gz soundera-activity-*.tar.gz.minisig SHA256SUMS SHA256SUMS.minisig
   image:
     runs-on: ubuntu-22.04
     permissions:

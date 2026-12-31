@@ -1,4 +1,4 @@
-# Run SoundEra Activity next to Navidrome. Put a reverse proxy (see Caddyfile) in front of it: the port is only
+# Run Vizamba Activity next to Navidrome. Put a reverse proxy (see Caddyfile) in front of it: the port is only
 # published on this machine's own address.
 services:
   activity:

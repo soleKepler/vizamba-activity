@@ -1,10 +1,10 @@
-# SoundEra Activity: plan
+# Vizamba Activity: plan
 
 A small Rust service that runs **next to** a Navidrome (OpenSubsonic) server and carries the social features
 Navidrome cannot: richer presence, follows, reactions, chat and "listen together". People keep their Navidrome and
-their library. SoundEra gets one setting (the service address) and falls back to plain `getNowPlaying` without it.
+their library. Vizamba gets one setting (the service address) and falls back to plain `getNowPlaying` without it.
 
-Status: weeks 1 to 4 built: login, presence, follows, reactions, chat, blocking and listen together on the service; SoundEra has screens for all but listen together; packaging (Docker, systemd, proxy examples, CI and release workflows) is in `deploy/` and `.github/` (login, presence, follows and feed on the service; SoundEra setting for the address, sending and reading presence with fallback). Nothing published. Fictional data only in tests and docs.
+Status: weeks 1 to 4 built: login, presence, follows, reactions, chat, blocking and listen together on the service; Vizamba has screens for all but listen together; packaging (Docker, systemd, proxy examples, CI and release workflows) is in `deploy/` and `.github/` (login, presence, follows and feed on the service; Vizamba setting for the address, sending and reading presence with fallback). Nothing published. Fictional data only in tests and docs.
 
 ## 1. Features, in priority order
 
@@ -40,7 +40,7 @@ JSON over HTTPS plus one WebSocket for live updates. Versioned under `/activity/
 - `GET  /activity/v1/ws?session=...` -> events: `presence`, `follow`, `reaction`, `chat`, `room` (M5)
 - Later: `/follows`, `/reactions`, `/chat/rooms`, `/rooms` (listen together).
 - Presence expires after 90 s without an update (client heart-beats every 15 s, as `getNowPlaying` is polled now).
-- Everything is optional for a client: no service, no features, SoundEra keeps working.
+- Everything is optional for a client: no service, no features, Vizamba keeps working.
 
 ## 4. Data model (SQLite, `rusqlite` + migrations)
 
@@ -57,7 +57,7 @@ emails are stored.
 - Chat: block / mute lists, retention limit, delete own messages. No media or links previews (no server-side fetching).
 - Logs never contain credentials or full tokens; web addresses are cut before `?`.
 - One process, one SQLite file, runs as an unprivileged user; ships with a systemd unit and a Docker example later.
-- A `SECURITY.md` like SoundEra's before anything is published.
+- A `SECURITY.md` like Vizamba's before anything is published.
 
 ## 6. Stack
 
@@ -70,13 +70,13 @@ lines of axum answering `ping` / `getUser`), with fictional users only.
 | Week | Result |
 |---|---|
 | 1 | Scaffold, config, fake Navidrome, login + session tokens, presence over HTTP and WebSocket, tests. |
-| 2 | SoundEra side: setting "activity service address", uses presence from the service, falls back to `getNowPlaying`. Follows (M2). |
+| 2 | Vizamba side: setting "activity service address", uses presence from the service, falls back to `getNowPlaying`. Follows (M2). |
 | 3 | Reactions (M3), chat (M4), moderation basics. |
 | 4 | Listen together (M5), hardening, packaging (systemd, Docker), docs, security policy. |
 
 ## 8. Open questions for the user
 
-1. Project name and repo: `SoundEra-Activity` (private first, like SoundEra) fine?
+1. Project name and repo: `Vizamba-Activity` (private first, like Vizamba) fine?
 2. Everyone on the server can see everyone's presence today; keep that default, or opt-in per user?
 3. Chat: server-wide room only at first, or direct messages from the start?
-4. Licence for this service (all rights reserved like SoundEra, or open source so others can self-host?).
+4. Licence for this service (all rights reserved like Vizamba, or open source so others can self-host?).
