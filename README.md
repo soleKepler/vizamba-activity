@@ -1,9 +1,9 @@
 # Vizamba Activity
 
-> Until 31 December 2026 this was SoundEra Activity. The program, its Docker image and its system service are still
-> called `soundera-activity`, so an installed copy keeps working. Version 0.7.0 and older look for updates at the old
-> address and log `GitHub answered 301`: watch the [releases](https://github.com/soleKepler/vizamba-activity/releases)
-> until you have a newer one.
+> Until 31 December 2026 this was SoundEra Activity. The program and its system service are still called
+> `soundera-activity`, so an installed copy keeps working. Version 0.7.0 and older look for updates at the old address
+> and cannot find them (`GitHub answered 301`): [update](#updates) them once by hand. **With Docker, change the image to
+> `ghcr.io/solekepler/vizamba-activity`**: the old one, `ghcr.io/ennuilife/soundera-activity`, stays at 0.7.0.
 
 **Live presence, follows, reactions, song suggestions and parties for people who share a Navidrome server.**
 
@@ -93,7 +93,7 @@ The tarball also holds the `deploy/` folder with the service file and proxy exam
 
 ### Option B: Docker
 
-An image is published with every release: `ghcr.io/ennuilife/soundera-activity`. With Docker Compose, save
+An image is published with every release: `ghcr.io/solekepler/vizamba-activity`. With Docker Compose, save
 `deploy/docker-compose.yml`, set `NAVIDROME_URL` to where Navidrome is reachable from the container, and:
 
 ```bash
@@ -131,7 +131,7 @@ curl http://127.0.0.1:4540/activity/v1/health              # {"status":"ok","ver
 
 The unit runs it as a private, throw-away user with its own data folder (`/var/lib/soundera-activity`) and with most
 of the system closed off. Logs: `journalctl -u soundera-activity -f`. The first line of every run says which version it is, for example
-`SoundEra Activity 0.3.0 (linux x86_64) starting`, and `soundera-activity --version` and `GET /activity/v1/health` say it too.
+`Vizamba Activity 0.8.0 (linux x86_64) starting`, and `soundera-activity --version` and `GET /activity/v1/health` say it too.
 
 ## Put HTTPS in front of it
 
@@ -262,7 +262,8 @@ it does for you:
   check the signature (`soundera-activity --verify FILE SIGNATURE`), refuses anything that does not match, then installs
   the new program next to the old one and renames it into place (so a failure never leaves half a program) and
   restarts the systemd service.
-- **Docker:** `docker compose pull && docker compose up -d`. To update automatically, run a tool such as Watchtower
+- **Docker:** `docker compose pull && docker compose up -d` (coming from 0.7.0 or older, first change the image in your
+  Compose file to `ghcr.io/solekepler/vizamba-activity:latest`). To update automatically, run a tool such as Watchtower
   yourself; the image is rebuilt for every release.
 - **By hand:** download the tarball and its `.minisig`, run `soundera-activity --verify FILE FILE.minisig`, then replace
   the program and `systemctl restart soundera-activity`. If you have minisign: `minisign -Vm FILE -P <key above>`.
@@ -370,8 +371,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 The workspace has two crates: `activity-core` (protocol types, session tokens, presence and suggestion rules; no network) and
-`activity-server` (the HTTP and WebSocket service). [PLAN.md](PLAN.md) holds the design notes. Releases are made by
-pushing a tag such as `v0.2.0`: the workflow builds the static program, a checksum file and the Docker image.
+`activity-server` (the HTTP and WebSocket service). [PLAN.md](PLAN.md) holds the design notes. Releases are built
+by the maintainer with `scripts/build-release.sh`, which puts the static program and the Docker image (with the very same
+program) in a draft release; the `release` workflow then signs and publishes them, without building anything.
 
 Contributions are welcome under the same licence.
 

@@ -1,8 +1,6 @@
 name: ci
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch: # by hand: the tests run on the maintainer's computer before every release
 permissions:
   contents: read
 jobs:

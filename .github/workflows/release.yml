@@ -1,73 +1,60 @@
-# Push a tag like v0.2.0 to build a static Linux program, a checksum file and a Docker image.
+# Signs and publishes a release that was built elsewhere (scripts/build-release.sh). It compiles nothing.
+# Run it by hand with the tag of a draft release that holds the tarball, SHA256SUMS, image.tar.gz and image.sha256.
 name: release
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The draft release's tag, for example v0.8.0"
+        required: true
 permissions:
   contents: read
+env:
+  TAG: ${{ inputs.tag }}
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
 jobs:
-  binary:
-    runs-on: ubuntu-22.04
+  image:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # to read a draft
+      packages: write
+    steps:
+      - name: Push the finished image
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --pattern 'image.*'
+          sha256sum -c image.sha256
+          docker load -i image.tar.gz
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$image:$TAG"
+          docker push "$image:latest"
+  sign:
+    needs: image
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
-        with:
-          targets: x86_64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-      - run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: The tag must match the version in Cargo.toml
-        run: |
-          set -euo pipefail
-          want="${GITHUB_REF_NAME#v}"
-          have="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import sys,json; print(json.load(sys.stdin)["packages"][0]["version"])')"
-          [ "$want" = "$have" ] || { echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $have"; exit 1; }
-      - name: Install the signing tool
-        run: cargo install rsign2 --locked --version 0.6.7
-      - run: cargo test --workspace --locked
-      - run: cargo build --release --locked -p activity-server --target x86_64-unknown-linux-musl
-      - name: Package
-        run: |
-          set -euo pipefail
-          name="soundera-activity-${GITHUB_REF_NAME}-linux-x86_64"
-          mkdir "$name"
-          cp target/x86_64-unknown-linux-musl/release/soundera-activity LICENSE README.md "$name/"
-          cp -r deploy "$name/deploy"
-          tar -czf "$name.tar.gz" "$name"
-          sha256sum "$name.tar.gz" > SHA256SUMS
-      - name: Sign
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq minisign
+      - name: Sign, check the signatures, publish
         env:
           ACTIVITY_SIGNING_KEY: ${{ secrets.ACTIVITY_SIGNING_KEY }}
+          PUBLIC_KEY: RWSxvwYiiiQcQQMP9+Pl6QpJi5DVfg8ibrI1Ms4Y2eOx6qD1/xQ8ta4/
         run: |
+          set -euo pipefail
           # The key file is readable by this user only, and removed however the step ends.
           umask 077
           trap 'rm -f "$RUNNER_TEMP/key"' EXIT
           printf '%s\n' "$ACTIVITY_SIGNING_KEY" > "$RUNNER_TEMP/key"
-          for f in soundera-activity-*.tar.gz SHA256SUMS; do
-            rsign sign -W -s "$RUNNER_TEMP/key" -x "$f.minisig" -t "version:$GITHUB_REF_NAME file:$f" "$f"
+          file="soundera-activity-$TAG-linux-x86_64.tar.gz"
+          gh release download "$TAG" --pattern "$file" --pattern SHA256SUMS
+          sha256sum -c SHA256SUMS
+          for f in "$file" SHA256SUMS; do
+            minisign -S -s "$RUNNER_TEMP/key" -x "$f.minisig" -t "version:$TAG file:$f" -m "$f" < /dev/null
+            minisign -V -P "$PUBLIC_KEY" -x "$f.minisig" -m "$f"
           done
-      - name: Publish
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "$GITHUB_REF_NAME" --title "Vizamba Activity $GITHUB_REF_NAME" --generate-notes soundera-activity-*.tar.gz soundera-activity-*.tar.gz.minisig SHA256SUMS SHA256SUMS.minisig
-  image:
-    # Only after the tests passed and the tag matched the version: a failing tag must not move `:latest`.
-    needs: binary
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Build and push
-        env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          owner="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
-          image="ghcr.io/$owner/soundera-activity"
-          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker build -t "$image:$GITHUB_REF_NAME" -t "$image:latest" .
-          docker push "$image:$GITHUB_REF_NAME"
-          docker push "$image:latest"
+          gh release upload "$TAG" "$file.minisig" SHA256SUMS.minisig
+          gh release delete-asset "$TAG" image.tar.gz --yes
+          gh release delete-asset "$TAG" image.sha256 --yes
+          gh release edit "$TAG" --draft=false --latest

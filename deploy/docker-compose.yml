@@ -2,7 +2,7 @@
 # published on this machine's own address.
 services:
   activity:
-    image: ghcr.io/ennuilife/soundera-activity:latest
+    image: ghcr.io/solekepler/vizamba-activity:latest
     # Or build it yourself from a clone of the repository:
     # build: ..
     restart: unless-stopped
